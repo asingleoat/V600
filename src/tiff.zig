@@ -317,6 +317,78 @@ pub fn loadRgbPageRows(allocator: std.mem.Allocator, path: []const u8, first_row
     return image;
 }
 
+/// The RGB page read from the top a band of rows at a time, with the
+/// scanner LUT inverted, so a large scan can be scaled down without holding
+/// it whole.
+pub const RgbRowReader = struct {
+    tiff: *c.TIFF,
+    info: PageInfo,
+    dpi: ?u32,
+    /// The IR page's, when the scan has one.
+    ir: ?PageInfo,
+    scanline_size: usize,
+    /// Inverse scanner LUT tables, three of 65536, when the page has a LUT.
+    lut_tables: ?[]u16,
+    next_row: u32 = 0,
+
+    pub fn open(allocator: std.mem.Allocator, path: []const u8) !RgbRowReader {
+        const path_z = try allocator.dupeZ(u8, path);
+        defer allocator.free(path_z);
+        ensureCustomTagsRegistered();
+        const tiff = openTiff(path_z.ptr, "r") orelse return error.TiffOpenFailed;
+        errdefer c.TIFFClose(tiff);
+        const ir = if (c.TIFFSetDirectory(tiff, 2) != 0) try readCurrentPageInfo(tiff) else null;
+        if (c.TIFFSetDirectory(tiff, 0) == 0) return error.MissingRgbPage;
+        const info = try readCurrentPageInfo(tiff);
+        const scanline_size_raw = c.TIFFScanlineSize(tiff);
+        if (scanline_size_raw <= 0) return error.UnsupportedTiff;
+        const scanline_size: usize = @intCast(scanline_size_raw);
+        if (scanline_size != try expectedScanlineSize(info.width, info.samples_per_pixel, info.bits_per_sample)) {
+            return error.UnsupportedTiff;
+        }
+        var lut_tables: ?[]u16 = null;
+        if (info.samples_per_pixel == 3 and info.bits_per_sample == 16) {
+            var count: u32 = 0;
+            var raw: ?*const u8 = null;
+            if (c.TIFFGetField(tiff, scanner_lut_tag, &count, &raw) != 0 and count == scanner_lut_len) {
+                if (raw) |lut_ptr| {
+                    const lut: *const [scanner_lut_len]u8 = @ptrCast(lut_ptr);
+                    lut_tables = try inverseLutTables(allocator, lut);
+                }
+            }
+        }
+        return .{
+            .tiff = tiff,
+            .info = info,
+            .dpi = readCurrentDpi(tiff),
+            .ir = ir,
+            .scanline_size = scanline_size,
+            .lut_tables = lut_tables,
+        };
+    }
+
+    pub fn close(self: *RgbRowReader, allocator: std.mem.Allocator) void {
+        if (self.lut_tables) |tables| allocator.free(tables);
+        c.TIFFClose(self.tiff);
+    }
+
+    /// Reads the next rows into `out`, as many whole rows as fit; returns
+    /// how many (0 at the page's end).
+    pub fn read(self: *RgbRowReader, out: []u8) !u32 {
+        const fit: u32 = @intCast(out.len / self.scanline_size);
+        const rows = @min(fit, self.info.height - self.next_row);
+        for (0..rows) |index| {
+            const line = out[index * self.scanline_size ..][0..self.scanline_size];
+            if (c.TIFFReadScanline(self.tiff, line.ptr, self.next_row + @as(u32, @intCast(index)), 0) < 0) {
+                return error.TiffReadFailed;
+            }
+        }
+        if (self.lut_tables) |tables| applyInverseLut(tables, out[0 .. rows * self.scanline_size]);
+        self.next_row += rows;
+        return rows;
+    }
+};
+
 pub fn loadRgbPageWithMetadata(allocator: std.mem.Allocator, path: []const u8) !RgbPageWithMetadata {
     return loadRgbPageWithMetadataTimed(allocator, path, null);
 }
@@ -771,14 +843,24 @@ fn applyScannerLut(allocator: std.mem.Allocator, tiff: *c.TIFF, image: Image) !v
 /// offset per channel, which Dmin subtraction removes. Outputs clipped at
 /// the black or white end map to the black or white point.
 pub fn linearizeRgb16(allocator: std.mem.Allocator, data: []u8, lut: *const [scanner_lut_len]u8) !void {
-    const tables = try allocator.alloc(u16, 3 * 65536);
+    const tables = try inverseLutTables(allocator, lut);
     defer allocator.free(tables);
+    applyInverseLut(tables, data);
+}
+
+/// The inverse of each channel's LUT, three tables of 65536.
+fn inverseLutTables(allocator: std.mem.Allocator, lut: *const [scanner_lut_len]u8) ![]u16 {
+    const tables = try allocator.alloc(u16, 3 * 65536);
     for (0..3) |channel| {
         const table = tables[channel * 65536 ..][0..65536];
         if (!buildInverseLut(lut[channel * 256 ..][0..256], table)) {
             for (table, 0..) |*value, index| value.* = @intCast(index);
         }
     }
+    return tables;
+}
+
+fn applyInverseLut(tables: []const u16, data: []u8) void {
     const samples = data.len / 2;
     for (0..samples) |index| {
         const bytes = data[index * 2 ..][0..2];

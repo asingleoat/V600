@@ -1,6 +1,8 @@
-//! Window chrome and Nuklear plumbing for the native UI: control panel and
-//! footer rects, layout rows, theme styling, and SDL-to-Nuklear input
-//! translation.
+//! Window chrome and Nuklear plumbing for the native UI: the layout (a top
+//! bar with the views and background activity, the control panel docked on
+//! the right, the canvas filling the rest, the Frame view's filmstrip under
+//! it, a status footer), layout rows,
+//! theme styling, and SDL-to-Nuklear input translation.
 
 const std = @import("std");
 const cerealgrain = @import("cerealgrain");
@@ -10,8 +12,53 @@ const ui_theme = cerealgrain.native_ui_theme;
 pub var runtime_ui_config = ui_theme.Config{};
 pub var active_control_panel_rect: c.struct_nk_rect = c.struct_nk_rect{ .x = 16.0, .y = 16.0, .w = 520.0, .h = 360.0 };
 pub var active_footer_rect: c.struct_nk_rect = c.struct_nk_rect{ .x = 0.0, .y = 704.0, .w = 1024.0, .h = 48.0 };
+pub var active_top_bar_rect: c.struct_nk_rect = c.struct_nk_rect{ .x = 0.0, .y = 0.0, .w = 1024.0, .h = 48.0 };
+/// Zero height when the filmstrip is not shown.
+pub var active_filmstrip_rect: c.struct_nk_rect = c.struct_nk_rect{ .x = 0.0, .y = 704.0, .w = 0.0, .h = 0.0 };
+/// The control panel folded away (Tab, or the top bar's button): the canvas
+/// takes the whole width.
+pub var panel_hidden: bool = false;
+
 pub fn controlPanelFlags() c_uint {
-    return c.NK_WINDOW_BORDER | c.NK_WINDOW_TITLE;
+    return c.NK_WINDOW_BORDER;
+}
+
+pub fn topBarFlags() c_uint {
+    return c.NK_WINDOW_BORDER | c.NK_WINDOW_NO_SCROLLBAR;
+}
+
+pub fn topBarRect() c.struct_nk_rect {
+    return active_top_bar_rect;
+}
+
+pub fn filmstripRect() c.struct_nk_rect {
+    return active_filmstrip_rect;
+}
+
+/// Thumbnails this tall; the bar has no scrollbar (the wheel scrolls it).
+pub fn filmstripCellHeight() f32 {
+    return runtime_ui_config.metrics().row(84.0);
+}
+
+fn filmstripHeight() f32 {
+    return barHeight(84.0);
+}
+
+pub fn topBarHeight() f32 {
+    return barHeight(28.0);
+}
+
+/// A bar holding one row of widgets this tall, inside `barPadding`.
+fn barHeight(row_height: f32) f32 {
+    const metrics = runtime_ui_config.metrics();
+    return metrics.row(row_height) + 2.0 * barPadding().y + 2.0 * metrics.border;
+}
+
+/// The top bar's and footer's window padding, tighter than the panel's;
+/// push it around their `nk_begin`.
+pub fn barPadding() c.struct_nk_vec2 {
+    const metrics = runtime_ui_config.metrics();
+    return c.nk_vec2(metrics.window_padding_x, @round(4.0 * metrics.scale));
 }
 
 pub fn footerBarFlags() c_uint {
@@ -38,17 +85,42 @@ pub fn updateUiChromeRects(window: *c.SDL_Window, model: *const cerealgrain.nati
         @floatFromInt(@max(window_w, 1)),
         @floatFromInt(@max(window_h, 1)),
     );
+    active_top_bar_rect = c.nk_rect(0.0, 0.0, @floatFromInt(@max(window_w, 1)), @min(topBarHeight(), @as(f32, @floatFromInt(@max(window_h, 1)))));
     active_control_panel_rect = controlPanelRectForSize(
         @floatFromInt(@max(window_w, 1)),
         @floatFromInt(@max(window_h, 1)),
         model,
     );
+    // Positives are a frame each: the Library steps through them instead.
+    const shown = model.active_view == .frame and model.process_selection_count > 0 and !model.isPositive();
+    const right: f32 = if (panel_hidden) @floatFromInt(@max(window_w, 1)) else active_control_panel_rect.x;
+    const height: f32 = if (shown) @min(filmstripHeight(), @max(0.0, active_footer_rect.y - active_top_bar_rect.h)) else 0.0;
+    active_filmstrip_rect = c.nk_rect(0.0, active_footer_rect.y - height, right, height);
 }
 
 /// Shows a word-wrapped tooltip when the next widget is hovered. Call it after
 /// the widget's layout row and before the widget.
+/// How long the pointer rests on a control before its tooltip shows:
+/// tooltips clarify; they are not how the UI explains itself.
+const tooltip_delay_ms: u64 = 700;
+
+/// The control the pointer rests on, by its bounds, since when, and when it
+/// was last seen hovered (a gap means the pointer left and came back).
+var tooltip_rect: c.struct_nk_rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+var tooltip_since_ms: u64 = 0;
+var tooltip_seen_ms: u64 = 0;
+
 pub fn tooltip(ctx: *c.struct_nk_context, text: []const u8) void {
     if (c.nk_widget_is_hovered(ctx) == 0) return;
+    const bounds = c.nk_widget_bounds(ctx);
+    const now = c.SDL_GetTicks();
+    const same = bounds.x == tooltip_rect.x and bounds.y == tooltip_rect.y and bounds.w == tooltip_rect.w and bounds.h == tooltip_rect.h;
+    if (!same or now -| tooltip_seen_ms > 100) {
+        tooltip_rect = bounds;
+        tooltip_since_ms = now;
+    }
+    tooltip_seen_ms = now;
+    if (now -| tooltip_since_ms < tooltip_delay_ms) return;
     var buffer: [512:0]u8 = undefined;
     const label = std.fmt.bufPrintZ(&buffer, "{s}", .{text[0..@min(text.len, buffer.len)]}) catch return;
     const font = ctx.style.font;
@@ -69,9 +141,6 @@ pub const CanvasArea = struct {
     h: c_int,
 };
 
-/// Where images are fitted: right of the control panel and above the
-/// footer, or the whole window above the footer when that leaves too little
-/// room (a narrow window).
 /// The render output in drawing coordinates: window points, since the
 /// render scale is the window's pixel density.
 pub fn renderLogicalSize(renderer: *c.SDL_Renderer) ?struct { w: c_int, h: c_int } {
@@ -87,26 +156,24 @@ pub fn renderLogicalSize(renderer: *c.SDL_Renderer) ?struct { w: c_int, h: c_int
     };
 }
 
+/// Where images are fitted: between the top bar, the filmstrip or the
+/// footer, and the control panel on the right (the whole width with the
+/// panel hidden), never under any of them.
 pub fn canvasArea(out_w: c_int, out_h: c_int) CanvasArea {
     const margin: c_int = @intFromFloat(runtime_ui_config.metrics().margin);
-    const panel = controlPanelRect();
-    const footer = footerBarRect();
-    const bottom: c_int = @max(1, @min(out_h, @as(c_int, @intFromFloat(footer.y))));
-    const left: c_int = @intFromFloat(panel.x + panel.w);
-    const beside = out_w - left - 2 * margin;
-    if (beside < 240 or beside * 10 < out_w * 3) {
-        return .{ .x = 0.0, .y = 0.0, .w = @max(1, out_w), .h = bottom };
-    }
+    const top: c_int = @intFromFloat(topBarRect().y + topBarRect().h);
+    const bottom: c_int = @max(top + 1, @min(out_h, @as(c_int, @intFromFloat(filmstripRect().y))));
+    const right: c_int = if (panel_hidden) out_w else @intFromFloat(controlPanelRect().x);
     return .{
-        .x = @floatFromInt(left + margin),
-        .y = @floatFromInt(margin),
-        .w = beside,
-        .h = @max(1, bottom - 2 * margin),
+        .x = @floatFromInt(margin),
+        .y = @floatFromInt(top + margin),
+        .w = @max(1, right - 2 * margin),
+        .h = @max(1, bottom - top - 2 * margin),
     };
 }
 
 pub fn footerBarHeight() f32 {
-    return runtime_ui_config.metrics().row(46.0);
+    return barHeight(24.0);
 }
 
 pub fn footerBarRectForSize(window_w: f32, window_h: f32) c.struct_nk_rect {
@@ -119,32 +186,18 @@ pub fn footerBarRectForSize(window_w: f32, window_h: f32) c.struct_nk_rect {
     );
 }
 
+/// The control panel, docked to the right edge from the top bar down to
+/// the footer; it scrolls when its contents run longer.
 pub fn controlPanelRectForSize(window_w: f32, window_h: f32, model: *const cerealgrain.native_ui.State) c.struct_nk_rect {
+    _ = model;
     const metrics = runtime_ui_config.metrics();
-    const available_w = @max(80.0, window_w - metrics.margin * 2.0);
-    const width = @min(metrics.panelWidth(window_w), available_w);
-    const available_h = @max(1.0, window_h - footerBarHeight() - metrics.margin * 3.0);
-    return c.nk_rect(
-        metrics.margin,
-        metrics.margin,
-        width,
-        @min(metrics.row(controlPanelBaseHeight(model)), available_h),
-    );
-}
-
-pub fn controlPanelBaseHeight(model: *const cerealgrain.native_ui.State) f32 {
-    return switch (model.active_view) {
-        // Tall enough for the roll section and every scan control; the
-        // panel is capped at the space above the footer.
-        .scan => 760.0,
-        .gallery => 330.0,
-        // The look's controls, then the Print section.
-        .frame => 1790.0 +
-            @as(f32, @floatFromInt(@min(model.process_selection_count, 12))) * 24.0,
-        .strip => 820.0 +
-            @as(f32, @floatFromInt(@min(model.processing_images.paths.len, 16))) * 24.0 +
-            @as(f32, @floatFromInt(@min(model.process_selection_count, 12))) * 50.0,
-    };
+    const width = @min(metrics.panelWidth(window_w), @max(80.0, window_w * 0.6));
+    const top = @min(topBarHeight(), window_h);
+    const height = @max(1.0, window_h - top - footerBarHeight());
+    // Hidden, it is still drawn, off the window's right edge: the views'
+    // panel code also starts and polls their work.
+    if (panel_hidden) return c.nk_rect(window_w, top, width, height);
+    return c.nk_rect(window_w - width, top, width, height);
 }
 
 pub fn layoutRow(ctx: *c.struct_nk_context, base_height: f32, columns: c_int) void {
@@ -155,16 +208,6 @@ pub fn layoutRow(ctx: *c.struct_nk_context, base_height: f32, columns: c_int) vo
 /// pointer until the row ends, so `ratios` must outlive it.
 pub fn layoutRowRatios(ctx: *c.struct_nk_context, base_height: f32, ratios: []const f32) void {
     c.nk_layout_row(ctx, c.NK_DYNAMIC, runtime_ui_config.metrics().row(base_height), @intCast(ratios.len), ratios.ptr);
-}
-
-pub fn layoutRowStatic(ctx: *c.struct_nk_context, base_height: f32, base_width: c_int, columns: c_int) void {
-    const metrics = runtime_ui_config.metrics();
-    c.nk_layout_row_static(
-        ctx,
-        metrics.row(base_height),
-        @intFromFloat(@round(@as(f32, @floatFromInt(base_width)) * metrics.scale)),
-        columns,
-    );
 }
 
 pub fn applyNuklearStyle(ctx: *c.struct_nk_context, config: ui_theme.Config) void {
@@ -391,7 +434,12 @@ pub fn pointInRect(rect: c.struct_nk_rect, x: f64, y: f64) bool {
 }
 
 pub fn pointInControlPanel(x: f64, y: f64) bool {
+    if (panel_hidden) return false;
     return pointInRect(controlPanelRect(), x, y);
+}
+
+pub fn pointInTopBar(x: f64, y: f64) bool {
+    return pointInRect(topBarRect(), x, y);
 }
 
 pub fn pointInFooterBar(x: f64, y: f64) bool {
@@ -399,7 +447,8 @@ pub fn pointInFooterBar(x: f64, y: f64) bool {
 }
 
 pub fn pointInUiChrome(x: f64, y: f64) bool {
-    return pointInControlPanel(x, y) or pointInFooterBar(x, y);
+    return pointInControlPanel(x, y) or pointInFooterBar(x, y) or pointInTopBar(x, y) or
+        (filmstripRect().h > 0 and pointInRect(filmstripRect(), x, y));
 }
 
 pub fn controlPanelShouldReceiveWheel(event: c.SDL_Event) bool {

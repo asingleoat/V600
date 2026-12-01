@@ -81,7 +81,17 @@ pub const Placement = struct {
     size_in: ?[2]f64 = null,
     /// Fill that box, trimming the image's edges, instead of fitting it.
     fill: bool = false,
+    /// Borderless paper: how far the image runs past each of the paper's
+    /// edges, in millimetres, where it reaches them, against the paper's
+    /// position varying in the printer. The raster keeps the driver's
+    /// overscan size; the rest of it stays white. Null takes the driver's
+    /// overscan instead (cupsBorderlessScalingFactor, 6% on Epson's 4x6),
+    /// which enlarges the whole layout, as macOS's own filter does, and so
+    /// cuts that much off every side.
+    bleed_mm: ?f64 = default_bleed_mm,
 };
+
+pub const default_bleed_mm: f64 = 0.5;
 
 /// Where the image lands.
 pub const Layout = struct {
@@ -102,9 +112,10 @@ pub const Layout = struct {
 };
 
 pub fn layout(page: raster.Page, width: usize, height: usize, placement: Placement) Layout {
+    const borderless = page.borderless_scale > 1.0;
+    if (borderless) if (placement.bleed_mm) |bleed_mm| return layoutBleeding(page, width, height, placement, bleed_mm);
     // Borderless, the driver crops the raster's overscan at the paper's
     // edges, so the whole layout scales up by it, as macOS's filter does.
-    const borderless = page.borderless_scale > 1.0;
     const overscan = if (borderless) page.borderless_scale else 1.0;
     const area: [4]f64 = if (borderless) raster.geometry(page).area else page.imageable;
     const area_w = area[2] - area[0];
@@ -149,6 +160,55 @@ pub fn layout(page: raster.Page, width: usize, height: usize, placement: Placeme
         .kept = if (turned) .{ kept[1], kept[0] } else kept,
         .size_in = .{ print_w / 72.0 / overscan, print_h / 72.0 / overscan },
         .source_ppi = 72.0 * overscan / scale,
+        .shrunk = shrunk,
+    };
+}
+
+/// A borderless layout at the print's true size, running `bleed_mm` past
+/// the paper's edges where it reaches them (no further than the raster's
+/// overscan allows).
+fn layoutBleeding(page: raster.Page, width: usize, height: usize, placement: Placement, bleed_mm: f64) Layout {
+    const area = raster.geometry(page).area;
+    const bleed = std.math.clamp(bleed_mm * 72.0 / 25.4, 0.0, @min(-area[0], -area[1]));
+    const paper_w = page.width_pt;
+    const paper_h = page.height_pt;
+    const paper_landscape = paper_w > paper_h;
+    const turned = (width > height) != paper_landscape and width != height;
+    const img_w: f64 = @floatFromInt(if (turned) height else width);
+    const img_h: f64 = @floatFromInt(if (turned) width else height);
+    var box_w = paper_w;
+    var box_h = paper_h;
+    if (placement.size_in) |sides| {
+        const long = sides[1] * 72.0;
+        const short = sides[0] * 72.0;
+        box_w = if (paper_landscape) long else short;
+        box_h = if (paper_landscape) short else long;
+    }
+    var shrunk = false;
+    if (box_w > paper_w + 0.5 or box_h > paper_h + 0.5) {
+        const s = @min(paper_w / box_w, paper_h / box_h);
+        box_w *= s;
+        box_h *= s;
+        shrunk = true;
+    }
+    // A side reaching the paper's edges runs past them.
+    if (box_w >= paper_w - 0.5) box_w = paper_w + 2.0 * bleed;
+    if (box_h >= paper_h - 0.5) box_h = paper_h + 2.0 * bleed;
+    const fit_scale = @min(box_w / img_w, box_h / img_h);
+    const fill_scale = @max(box_w / img_w, box_h / img_h);
+    const scale = if (placement.fill) fill_scale else fit_scale;
+    const print_w = if (placement.fill) box_w else img_w * scale;
+    const print_h = if (placement.fill) box_h else img_h * scale;
+    const kept = [2]f64{ @min(1.0, print_w / (img_w * scale)), @min(1.0, print_h / (img_h * scale)) };
+    const x0 = (paper_w - print_w) / 2.0;
+    const y0 = (paper_h - print_h) / 2.0;
+    return .{
+        .rect = .{ x0, y0, x0 + print_w, y0 + print_h },
+        .turned = turned,
+        .kept = if (turned) .{ kept[1], kept[0] } else kept,
+        // On the paper: the bleed falls off it.
+        .size_in = .{ @min(print_w, paper_w) / 72.0, @min(print_h, paper_h) / 72.0 },
+        .source_ppi = 72.0 / scale,
         .shrunk = shrunk,
     };
 }
@@ -480,4 +540,29 @@ pub fn submit(allocator: std.mem.Allocator, prepared: *const Prepared, source: *
         return err;
     };
     return submission.finish();
+}
+
+test "borderless, the image bleeds a little past the paper instead of the driver's overscan" {
+    // Epson's 4x6 borderless: the driver's overscan is 6%.
+    const page = raster.Page{ .width_pt = 288, .height_pt = 432, .imageable = .{ 0, 0, 288, 432 }, .borderless_scale = 1.06, .dpi = 360 };
+    const bleed = 0.5 * 72.0 / 25.4;
+    // A 3:2 frame on 4x6: the long side bleeds 0.5 mm each end, the short
+    // side in proportion, a third less.
+    const placed = layout(page, 300, 450, .{ .size_in = .{ 4, 6 } });
+    try std.testing.expectApproxEqAbs(-bleed, placed.rect[1], 1e-9);
+    try std.testing.expectApproxEqAbs(432.0 + bleed, placed.rect[3], 1e-9);
+    try std.testing.expectApproxEqAbs(-bleed * 2.0 / 3.0, placed.rect[0], 1e-9);
+    try std.testing.expectEqual([2]f64{ 4, 6 }, placed.size_in);
+    try std.testing.expectEqual([2]f64{ 1, 1 }, placed.kept);
+    // The driver's overscan instead cuts 3% off every side.
+    const driver = layout(page, 300, 450, .{ .size_in = .{ 4, 6 }, .bleed_mm = null });
+    try std.testing.expectApproxEqAbs(-0.03 * 432.0, driver.rect[1], 1e-9);
+    // A print smaller than the paper keeps its true size and bleeds nowhere.
+    const letter = raster.Page{ .width_pt = 612, .height_pt = 792, .imageable = .{ 0, 0, 612, 792 }, .borderless_scale = 1.03, .dpi = 360 };
+    const small = layout(letter, 300, 450, .{ .size_in = .{ 4, 6 } });
+    try std.testing.expectApproxEqAbs(288.0, small.rect[2] - small.rect[0], 1e-9);
+    try std.testing.expectApproxEqAbs(432.0, small.rect[3] - small.rect[1], 1e-9);
+    // The bleed stays inside the raster's overscan.
+    const wide = layout(page, 300, 450, .{ .bleed_mm = 50 });
+    try std.testing.expect(wide.rect[1] >= raster.geometry(page).area[1] - 1e-9);
 }

@@ -40,6 +40,8 @@ fn printUsage() void {
         \\      --profile FILE             the paper's ICC profile (default: the driver's for the paper)
         \\      --size SIZE                print size (4x6, 8x10, a4, ...), default the printable area
         \\      --fill                     fill the size, trimming the image, instead of fitting it
+        \\      --bleed MM|driver          borderless paper: how far past the paper's edges to print
+        \\                                 (default 0.5 mm), or the driver's own overscan
         \\      --intent INTENT            perceptual, relative_colorimetric (default), saturation, absolute_colorimetric
         \\      --no-bpc                   without black point compensation
         \\      --copies N
@@ -69,6 +71,7 @@ const Parsed = struct {
     profile: ?[]const u8 = null,
     size: ?[]const u8 = null,
     fill: bool = false,
+    bleed_mm: ?f64 = printing.job.default_bleed_mm,
     intent: icc.Intent = .relative_colorimetric,
     bpc: bool = true,
     copies: u32 = 1,
@@ -98,6 +101,8 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Pa
             parsed.size = args.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--fill")) {
             parsed.fill = true;
+        } else if (std.mem.eql(u8, arg, "--bleed")) {
+            parsed.bleed_mm = try parseBleed(args.next() orelse return error.MissingValue);
         } else if (std.mem.eql(u8, arg, "--intent")) {
             parsed.intent = icc.intentNamed(args.next() orelse return error.MissingValue) orelse return error.InvalidIntent;
         } else if (std.mem.eql(u8, arg, "--no-bpc")) {
@@ -115,6 +120,15 @@ fn parseArgs(allocator: std.mem.Allocator, args: *std.process.Args.Iterator) !Pa
         }
     }
     return parsed;
+}
+
+/// Millimetres past the paper's edges on borderless paper, or "driver" for
+/// the driver's own overscan.
+fn parseBleed(text: []const u8) !?f64 {
+    if (std.mem.eql(u8, text, "driver")) return null;
+    const mm = std.fmt.parseFloat(f64, text) catch return error.InvalidBleed;
+    if (!(mm >= 0.0 and mm <= 5.0)) return error.InvalidBleed;
+    return mm;
 }
 
 fn loadPpd(allocator: std.mem.Allocator, io: std.Io, parsed: Parsed) !printing.ppd.Ppd {
@@ -201,7 +215,7 @@ fn printFile(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.I
         const eq = std.mem.indexOfScalar(u8, text, '=') orelse return error.InvalidOption;
         try choices.append(allocator, .{ .keyword = text[0..eq], .choice = text[eq + 1 ..] });
     }
-    var placement = printing.job.Placement{ .fill = parsed.fill };
+    var placement = printing.job.Placement{ .fill = parsed.fill, .bleed_mm = parsed.bleed_mm };
     if (parsed.size) |name| {
         if (!std.mem.eql(u8, name, "page")) {
             const size = prints.sizeNamed(name) orelse return error.UnknownPrintSize;

@@ -3,6 +3,7 @@
 # dpi = 3200  # Scan resolution (800, 1200, 1600, 3200, 6400)
 # mode = "rgb+ir"  # Scan mode: rgb+ir, rgb, ir
 # autoselect = true  # Auto-detect film area on preview
+# exposure = "affine"  # Film LUT stretch (macOS): affine (film black to white) or linear (zero to film white)
 
 [selection]
 # sel_x_in = 0.0  # Selection X offset (inches)

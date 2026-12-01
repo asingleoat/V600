@@ -8,6 +8,25 @@ const rgb_space = @import("rgb_space.zig");
 pub const exact_percentile_sample_limit: usize = 0;
 pub const default_percentile_sample_limit: usize = 16_384;
 
+pub const Input = enum { negative, positive };
+
+/// The display curve's contrast a positive is decoded at: rendered at this
+/// contrast with no automatic exposure or white balance, it comes out as
+/// it went in.
+pub const positive_contrast: f64 = 1.0;
+
+/// Positives' log exposures at or below this are black: the decoders'
+/// floor (1e-7 of white) and the display curve's ends lie under it.
+const positive_floor_log_exposure: f64 = -6.0;
+
+/// The log10 exposure the display curve at `contrast` turns into display
+/// light `light` (linear, 0 to 1): its inverse.
+pub fn displayCurveInverse(light: f64, contrast: f64) f64 {
+    const l = std.math.clamp(light, 1e-7, 1.0 - 1e-7);
+    const key = std.math.pow(f64, displayCurveKeyPower(contrast), 1.0 / contrast);
+    return @log10(key) + @log10(l / (1.0 - l)) / contrast;
+}
+
 pub const RenderToDisplayOptions = struct {
     /// Contrast of the display curve, a log-logistic through 18% grey: its
     /// exponent, so 1 is gentle and higher is punchier.
@@ -16,6 +35,12 @@ pub const RenderToDisplayOptions = struct {
     percentile_hi: f64 = 99.5,
     /// Exposure in stops on top of the automatic exposure.
     exposure_compensation: f64 = 0.0,
+    /// How much of the automatic exposure applies, 0 (none: the input's
+    /// own exposure, as a positive comes) to 1.
+    auto_exposure: f64 = 1.0,
+    /// What the input holds: film density (a negative, through the film's
+    /// curve), or log exposure already (a positive, from positive.zig).
+    input: Input = .negative,
     /// The display lightness (Oklab L, 0 to 1) the frame's highlights land
     /// at: automatic exposure then places the 99th percentile of the
     /// frame's lightness there, within two stops of where the log-average
@@ -174,6 +199,8 @@ const DisplayTransform = struct {
     offset: [3]f64,
     inv_gamma_toe: f64,
     toe: f64,
+    /// The input is log exposure already (a positive).
+    positive: bool = false,
     chroma_gain: f64,
     log_offset: [3]f64,
     table: [display_table_entries]f32,
@@ -387,7 +414,7 @@ inline fn displayLogExposure(transform: *const DisplayTransform, rgb: anytype) [
     var x: [3]f64 = undefined;
     inline for (0..3) |channel| {
         const density = @as(f64, rgb[channel]) * transform.scale[channel] + transform.offset[channel];
-        x[channel] = curveLookup(transform, density);
+        x[channel] = if (transform.positive) density else curveLookup(transform, density);
     }
     const mean = (x[0] + x[1] + x[2]) / 3.0;
     inline for (0..3) |channel| {
@@ -582,6 +609,7 @@ fn buildDisplayTransform(
     transform.offset = .{ 0.0, 0.0, 0.0 };
     transform.inv_gamma_toe = 1.0 / (options.film_gamma * options.film_toe);
     transform.toe = options.film_toe;
+    transform.positive = options.input == .positive;
     transform.chroma_gain = 1.0 / (1.0 - options.dye_crosstalk);
     transform.log_offset = .{ 0.0, 0.0, 0.0 };
     for (&transform.curve_table, 0..) |*entry, index| {
@@ -614,7 +642,10 @@ fn buildDisplayTransform(
         const r: f64 = @as(f64, input[index]);
         const g: f64 = @as(f64, input[index + 1]);
         const b: f64 = @as(f64, input[index + 2]);
-        if (!(pixelLuminance(r, g, b) > 0.001)) continue;
+        // A negative's empty pixels have no density; a positive's input is
+        // log exposure, mostly below zero, empty only at the decoder's floor.
+        const measured = if (transform.positive) @max(r, @max(g, b)) > positive_floor_log_exposure else pixelLuminance(r, g, b) > 0.001;
+        if (!measured) continue;
         values[count] = @floatCast(r);
         values[sample_count + count] = @floatCast(g);
         values[2 * sample_count + count] = @floatCast(b);
@@ -672,10 +703,10 @@ fn buildDisplayTransform(
     const shift_mean = lumaOf(transform.luma, shifts[0], shifts[1], shifts[2]);
     var balance: [3]f64 = undefined;
     for (&balance, shifts) |*offset, shift| offset.* = shift - shift_mean;
-    const anchor = if (options.highlight_target > 0.0 and count > 0 and options.highlight_mix > 0.0)
+    const anchor = options.auto_exposure * (if (options.highlight_target > 0.0 and count > 0 and options.highlight_mix > 0.0)
         automatic + options.highlight_mix * (try highlightExposure(In, allocator, input, pixels[0..count], transform, options.contrast, automatic, balance, options.highlight_target) - automatic)
     else
-        automatic;
+        automatic);
     const exposure = anchor + options.exposure_compensation * @log10(2.0);
     for (&transform.log_offset, balance) |*offset, shift| {
         offset.* = exposure + shift;
@@ -883,6 +914,7 @@ fn validateRenderOptions(options: RenderToDisplayOptions) !void {
     if (!finite(options.highlight_target) or options.highlight_target < 0.0 or options.highlight_target >= 1.0) return error.InvalidRenderAdjustment;
     if (!finite(options.highlight_mix) or options.highlight_mix < 0.0 or options.highlight_mix > 1.0) return error.InvalidRenderAdjustment;
     if (!finite(options.neutral_white_balance) or options.neutral_white_balance < 0.0 or options.neutral_white_balance > 1.0) return error.InvalidRenderWhiteBalance;
+    if (!finite(options.auto_exposure) or options.auto_exposure < 0.0 or options.auto_exposure > 1.0) return error.InvalidRenderAdjustment;
 }
 
 fn workerCountForPixels(pixel_count: usize, min_pixels: usize) usize {
@@ -1304,4 +1336,32 @@ test "highlight-targeted exposure puts the 99th percentile of lightness at the t
         std.mem.sort(f64, &lightness, {}, std.sort.asc(f64));
         try std.testing.expectApproxEqAbs(target, lightness[lightness.len * 99 / 100], 0.01);
     }
+}
+
+test "a positive's automatic exposure and white balance measure it" {
+    const allocator = std.testing.allocator;
+    // A grey scene a stop and a half under, with a warm cast: log exposures.
+    const count = 64;
+    var scene: [count * 3]f64 = undefined;
+    for (0..count) |i| {
+        const level = @log10(0.18 / 2.8) + 0.3 * (@as(f64, @floatFromInt(i % 8)) / 7.0 - 0.5);
+        scene[i * 3] = level + 0.05;
+        scene[i * 3 + 1] = level;
+        scene[i * 3 + 2] = level - 0.05;
+    }
+    var as_shot: [count * 3]u16 = undefined;
+    try renderToDisplay(allocator, &scene, &as_shot, .{ .input = .positive, .auto_exposure = 0.0, .auto_white_balance = 0.0, .dye_crosstalk = 0.0, .primaries = .srgb });
+    var automatic: [count * 3]u16 = undefined;
+    try renderToDisplay(allocator, &scene, &automatic, .{ .input = .positive, .auto_exposure = 1.0, .auto_white_balance = 1.0, .dye_crosstalk = 0.0, .primaries = .srgb });
+    // Brighter, and the cast gone.
+    var as_shot_green: u64 = 0;
+    var automatic_green: u64 = 0;
+    var cast: i64 = 0;
+    for (0..count) |i| {
+        as_shot_green += as_shot[i * 3 + 1];
+        automatic_green += automatic[i * 3 + 1];
+        cast += @intCast(@abs(@as(i64, automatic[i * 3]) - @as(i64, automatic[i * 3 + 2])));
+    }
+    try std.testing.expect(automatic_green > as_shot_green + count * 4000);
+    try std.testing.expect(@divTrunc(cast, count) < 500);
 }

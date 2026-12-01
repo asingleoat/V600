@@ -6,6 +6,7 @@ const processing_config = @import("../processing/config.zig");
 const processing_export = @import("../processing/export.zig");
 const processing_events = @import("../processing/events.zig");
 const processing_frame_adjust = @import("../processing/frame_adjust.zig");
+const processing_looks = @import("../processing/looks.zig");
 const processing_frames = @import("../processing/frames.zig");
 const processing_webgpu = @import("../processing/webgpu.zig");
 const processing_render = @import("../processing/render.zig");
@@ -15,9 +16,11 @@ const scanner_contracts = @import("../scanner/contracts.zig");
 const scanner_events = @import("../scanner/events.zig");
 const print_order = @import("print_order.zig");
 const process_cache = @import("process_cache.zig");
+const roll_files = @import("../roll.zig");
 const scan_workflow = @import("scan_workflow.zig");
 const trash_files = @import("trash.zig");
 const tiff = @import("../tiff.zig");
+const codecs = @import("../codecs.zig");
 
 pub const ScanControls = scan_workflow.ScanControls;
 pub const ScanMode = scan_workflow.ScanMode;
@@ -275,6 +278,10 @@ fn clampFloat(value: f64, min_value: f64, max_value: f64) f64 {
     return @min(@max(value, min_value), max_value);
 }
 
+/// The files kept beside a scan that belong to it alone; trashing or
+/// deleting the scan takes them too. Its exports stay.
+const scan_sidecar_suffixes = [_][]const u8{ processing_frame_adjust.suffix, roll_files.framing_suffix, roll_files.processed_suffix };
+
 pub const ProcessExportControls = struct {
     basename: []const u8 = "",
     export_ir_neg: bool = false,
@@ -307,15 +314,6 @@ pub const ProcessImageMutation = struct {
     image_idx: usize,
     image_count: usize,
     switched: bool,
-};
-
-pub const GalleryInfo = struct {
-    files: [][]u8,
-    active_index: ?usize,
-    image_count: usize,
-    filename: []const u8,
-    can_navigate: bool,
-    status: []const u8,
 };
 
 pub const ProcessSettingsDraft = struct {
@@ -382,20 +380,24 @@ pub const View = enum {
     strip,
     /// One frame's look, previewed live.
     frame,
-    gallery,
+    /// Every frame of the roll or folder.
+    library,
+    /// One frame on the sheet, soft-proofed, and printing it.
+    print,
 
     pub fn titleZ(self: View) [*:0]const u8 {
         return switch (self) {
             .scan => "Scan",
             .strip => "Strip",
-            .frame => "Frame",
-            .gallery => "Gallery",
+            .frame => "Edit",
+            .library => "Library",
+            .print => "Print",
         };
     }
 
     /// The views working on the loaded scan.
     pub fn isProcessing(self: View) bool {
-        return self == .strip or self == .frame;
+        return self == .strip or self == .frame or self == .print;
     }
 };
 
@@ -406,8 +408,27 @@ pub const State = struct {
     processing: app_state.ProcessingState = .{},
     processing_config: processing_config.LoadedConfig = .{},
     processing_images: tiff.ImageList = .{ .paths = &.{} },
-    gallery_files: processing_export.GalleryFileList = .{ .files = &.{} },
     processing_preview: ?processing_workflow.QuickPreview = null,
+    /// What the Library, Strip, and Frame views work on: the scans (a roll
+    /// or the scans folder), or digital positives opened from elsewhere.
+    collection: Collection = .scans,
+    positive_dir_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    positive_dir_len: usize = 0,
+    positive_out_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    positive_out_len: usize = 0,
+    /// Positives opened as files rather than a folder (owned).
+    positive_files: ?[][]u8 = null,
+    /// The scans' folders, to go back to from positives.
+    scans_input_dir: []const u8 = "",
+    scans_output_dir: []const u8 = "",
+    /// How the loaded positive's pixels relate to light, for its renders
+    /// (owned).
+    positive_encoding: codecs.Encoding = .{ .display = null },
+    /// Asks the main loop to show the previous (-1) or next (1) positive.
+    image_step_request: i32 = 0,
+    /// The last scan or preview's failure, in plain words, until the next
+    /// one starts: the status line moves on, the Scan view keeps it.
+    last_scan_error: []const u8 = "",
     processing_result_cache: process_cache.ProcessResultCache = .{},
     status: []const u8 = "",
     quit_requested: bool = false,
@@ -445,6 +466,9 @@ pub const State = struct {
     process_last_rotation: i32 = default_process_output_rotation,
     process_rebate_rect: ?ProcessSelection = null,
     /// Frames saved for the loaded image, laid over its first auto-detect.
+    /// The open roll's film stock: it applies while the roll is open,
+    /// without changing processing.toml's.
+    stock_override: ?processing_config.FixedString = null,
     process_saved_framing: ?ProcessFraming = null,
     process_saved_framing_unapplied: bool = false,
     /// Set when frames with their own rebate were restored, so the UI
@@ -468,19 +492,31 @@ pub const State = struct {
     process_adjustments_path_len: usize = 0,
     /// Looks changed since they were last saved.
     process_adjustments_dirty: bool = false,
+    /// The roll's or folder's look (`look.json` beside the image), under
+    /// each frame's own.
+    folder_look: processing_frame_adjust.Adjustments = .{},
+    folder_look_dirty: bool = false,
+    /// Which look the Frame view's settings change.
+    look_target: LookTarget = .frame,
+    /// The Frame view shows the frame one look down: without its own look,
+    /// or, editing the roll's, without that.
+    show_before: bool = false,
+    /// A look pinned as a reference, shown beside the frame it was pinned on
+    /// while that frame's look is edited.
+    pinned_look: ?PinnedLook = null,
+    look_clipboard: ?processing_frame_adjust.Adjustments = null,
+    look_history: LookHistory = .{},
     /// The frame the Frame view shows and edits.
     frame_view_index: usize = 0,
     process_exporting: bool = false,
     process_export_files_written: usize = 0,
     process_status_buffer: [128]u8 = undefined,
-    gallery_status_buffer: [128]u8 = undefined,
     /// Where Trash sends files: the system Trash, or a `.trash` folder beside
     /// them in tests and smokes.
     trash: trash_files.Mover = trash_files.moveToTrash,
     process_dmin_buffer: [64]u8 = undefined,
     processing_gpu_request: processing_webgpu.Request = .{},
     processing_generation: usize = 0,
-    gallery_index: usize = 0,
 
     pub fn init(scan_dir: []const u8, output_dir: []const u8, image_count: usize) State {
         return .{
@@ -491,14 +527,14 @@ pub const State = struct {
 
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
         self.clearProcessingPreview(allocator);
+        self.freePositiveFiles(allocator);
+        self.positive_encoding.deinit(allocator);
+        self.positive_encoding = .{ .display = null };
         self.processing_result_cache.deinit(allocator);
         self.processing_images.deinit(allocator);
         self.processing_images = .{ .paths = &.{} };
-        self.gallery_files.deinit(allocator);
-        self.gallery_files = .{ .files = &.{} };
         self.processing.image_count = 0;
         self.processing.image_idx = 0;
-        self.gallery_index = 0;
     }
 
     pub fn show(self: *State, view: View) void {
@@ -656,6 +692,7 @@ pub const State = struct {
             return false;
         };
         self.pending_command = .{ .preview_scan = plan };
+        self.last_scan_error = "";
         self.beginPreviewRequest();
         return true;
     }
@@ -719,9 +756,70 @@ pub const State = struct {
         return true;
     }
 
-    /// Points the Process tab and the gallery at other directories (a
+    /// Points the Process tab at other directories (a
     /// roll's strips and exports, or back to the defaults) and drops the
     /// loaded image.
+    pub fn isPositive(self: *const State) bool {
+        return self.collection == .positives;
+    }
+
+    /// Opens digital positives: one folder (every TIFF in it), or files
+    /// (all in one folder). Their exports go to `<frames_root>/<folder>/`.
+    pub fn openPositives(self: *State, allocator: std.mem.Allocator, io: std.Io, paths: []const []const u8, frames_root: []const u8) !void {
+        if (paths.len == 0) return;
+        const is_dir = paths.len == 1 and blk: {
+            const stat = std.Io.Dir.cwd().statFile(io, paths[0], .{}) catch break :blk false;
+            break :blk stat.kind == .directory;
+        };
+        const folder = if (is_dir) std.mem.trimEnd(u8, paths[0], "/") else std.fs.path.dirname(paths[0]) orelse ".";
+        if (folder.len > self.positive_dir_buffer.len) return error.NameTooLong;
+        var files: ?[][]u8 = null;
+        if (!is_dir) {
+            const owned = try allocator.alloc([]u8, paths.len);
+            var filled: usize = 0;
+            errdefer {
+                for (owned[0..filled]) |file| allocator.free(file);
+                allocator.free(owned);
+            }
+            for (paths, owned) |path, *out| {
+                out.* = try allocator.dupe(u8, path);
+                filled += 1;
+            }
+            files = owned;
+        }
+        const out = try std.fmt.bufPrint(&self.positive_out_buffer, "{s}/{s}", .{ frames_root, std.fs.path.basename(folder) });
+        self.positive_out_len = out.len;
+        @memcpy(self.positive_dir_buffer[0..folder.len], folder);
+        self.positive_dir_len = folder.len;
+        if (self.collection == .scans) {
+            self.scans_input_dir = self.processing.input_dir;
+            self.scans_output_dir = self.processing.output_dir;
+        }
+        try self.saveFrameAdjustments(allocator, io);
+        self.freePositiveFiles(allocator);
+        self.positive_files = files;
+        self.collection = .positives;
+        self.process_adjustments_path_len = 0;
+        self.setProcessingDirectories(allocator, io, self.positive_dir_buffer[0..self.positive_dir_len], self.positive_out_buffer[0..self.positive_out_len]);
+    }
+
+    /// Back to the scans from positives.
+    pub fn openScans(self: *State, allocator: std.mem.Allocator, io: std.Io) void {
+        if (self.collection == .scans) return;
+        self.saveFrameAdjustments(allocator, io) catch {};
+        self.freePositiveFiles(allocator);
+        self.collection = .scans;
+        self.process_adjustments_path_len = 0;
+        self.setProcessingDirectories(allocator, io, self.scans_input_dir, self.scans_output_dir);
+    }
+
+    fn freePositiveFiles(self: *State, allocator: std.mem.Allocator) void {
+        const files = self.positive_files orelse return;
+        for (files) |file| allocator.free(file);
+        allocator.free(files);
+        self.positive_files = null;
+    }
+
     pub fn setProcessingDirectories(
         self: *State,
         allocator: std.mem.Allocator,
@@ -729,13 +827,19 @@ pub const State = struct {
         input_dir: []const u8,
         output_dir: []const u8,
     ) void {
+        // Another folder (a roll opened, say) leaves the positives.
+        if (self.collection == .positives and !std.mem.eql(u8, input_dir, self.positive_dir_buffer[0..self.positive_dir_len])) {
+            self.saveFrameAdjustments(allocator, io) catch {};
+            self.freePositiveFiles(allocator);
+            self.collection = .scans;
+            self.process_adjustments_path_len = 0;
+        }
         self.clearProcessingPreview(allocator);
         self.processing.input_dir = input_dir;
         self.processing.output_dir = output_dir;
         self.processing.input_path = "";
         self.processing.image_idx = 0;
         _ = self.refreshProcessingImageList(allocator, io) catch {};
-        _ = self.refreshGalleryFiles(allocator, io) catch {};
     }
 
     pub fn scannerWorkActive(self: State) bool {
@@ -749,6 +853,7 @@ pub const State = struct {
 
     fn queueScanPlan(self: *State, plan: ScanStartPlan) void {
         self.pending_command = .{ .scan_start = plan };
+        self.last_scan_error = "";
         self.beginHandleScan(plan);
         self.active_scan_selection = self.scan_controls.selection;
     }
@@ -802,6 +907,7 @@ pub const State = struct {
                 self.scanner_progress_percent = null;
                 self.preview_requested = false;
                 const detail = scannerErrorText(failure.detail);
+                self.last_scan_error = detail;
                 if (self.active_scan_mode != null) {
                     self.setHandleScanErrorStatus(detail);
                 } else {
@@ -914,6 +1020,9 @@ pub const State = struct {
 
     pub fn applyScannerConfig(self: *State, loaded: scanner_config.LoadedConfig) void {
         if (loaded.active.autoselect) self.scan_controls.autoselect = loaded.values.autoselect;
+        if (loaded.active.exposure) {
+            if (std.meta.stringToEnum(ExposureMode, loaded.values.exposure.slice())) |exposure| self.scan_controls.exposure = exposure;
+        }
         if (loaded.active.mode) {
             if (scanModeFromConfig(loaded.values.mode.slice())) |mode| {
                 self.scan_controls.setMode(mode);
@@ -956,6 +1065,8 @@ pub const State = struct {
         updates.active.mode = true;
         updates.values.autoselect = self.scan_controls.autoselect;
         updates.active.autoselect = true;
+        updates.values.exposure.set(self.scan_controls.exposure.wireValue()) catch unreachable;
+        updates.active.exposure = true;
         if (self.scan_controls.selectionForConfig(self.scanner.info())) |area| {
             updates.values.sel_x_in = area.x;
             updates.active.sel_x_in = true;
@@ -1014,7 +1125,7 @@ pub const State = struct {
             count += 1;
         }
         return .{
-            .active = self.processing_config.activeStock(),
+            .active = self.activeStock(),
             .stocks = out_stocks[0..count],
         };
     }
@@ -1031,10 +1142,18 @@ pub const State = struct {
         try processing_config.saveLoadedFile(allocator, io, path, self.processing_config);
     }
 
+    /// A load started from outside the Strip and Frame views shows the
+    /// Strip view; from either of them the view stays.
     pub fn beginProcessingImageLoad(self: *State, path: []const u8, index: usize) void {
-        self.active_view = .strip;
+        if (!self.active_view.isProcessing()) self.active_view = .strip;
         self.processing.beginImageLoad(path, index);
         self.status = "Loading image...";
+    }
+
+    /// The film stock processing uses: the open roll's, else the config's.
+    pub fn activeStock(self: *const State) ?[]const u8 {
+        if (self.stock_override) |*stock| return if (stock.len == 0) null else stock.slice();
+        return self.processing_config.activeStock();
     }
 
     pub fn beginProcessingImageLoadRequest(self: *State, path: []const u8, index: usize) usize {
@@ -1085,6 +1204,15 @@ pub const State = struct {
         );
         self.processing_preview = loaded;
         preview.* = null;
+        if (self.collection == .positives) {
+            // A positive is one frame, whole, and needs its profile.
+            self.process_selections[0] = .{ .x = 0.0, .y = 0.0, .w = @floatFromInt(loaded.preview_width), .h = @floatFromInt(loaded.preview_height), .angle = 0.0, .rotation = 0 };
+            self.process_selection_count = 1;
+            self.process_active_selection = null;
+            self.positive_encoding.deinit(allocator);
+            self.positive_encoding = codecs.encodingOf(allocator, path) catch .{ .display = null };
+            return true;
+        }
         self.process_auto_detect_pending = true;
         return true;
     }
@@ -1095,7 +1223,12 @@ pub const State = struct {
         io: std.Io,
     ) !void {
         const had_input_path = self.processing.input_path.len != 0;
-        var images = try processing_workflow.findImages(allocator, io, self.processing.input_dir);
+        var images = if (self.positive_files) |files|
+            try existingFiles(allocator, io, files)
+        else if (self.collection == .positives)
+            tiff.ImageList{ .paths = try codecs.listFolder(allocator, io, self.processing.input_dir) }
+        else
+            try processing_workflow.findImages(allocator, io, self.processing.input_dir);
         errdefer images.deinit(allocator);
         const retained_index = processing_workflow.retainedImageIndex(
             self.processing_images.paths,
@@ -1125,7 +1258,10 @@ pub const State = struct {
         }
         const path = self.processing_images.paths[index];
         const generation = self.beginProcessingImageLoadRequest(path, index);
-        const preview = try processing_workflow.loadQuickPreview(allocator, path, preview_size);
+        const preview = if (self.collection == .positives)
+            try processing_workflow.loadPositivePreview(allocator, path, preview_size)
+        else
+            try processing_workflow.loadQuickPreview(allocator, path, preview_size);
         errdefer preview.deinit(allocator);
         var owned_preview: ?processing_workflow.QuickPreview = preview;
         _ = self.finishProcessingImageLoadResult(allocator, generation, index, path, &owned_preview);
@@ -1191,7 +1327,7 @@ pub const State = struct {
         var buffer: [processing_config.max_entries]processing_config.Override = undefined;
         const base = self.processing_config.overrides(&buffer);
         return .{
-            .stock = self.processing_config.activeStock(),
+            .stock = self.activeStock(),
             .dmin = self.processing.dmin,
             .render_options = .{
                 .contrast = processingConfigFloat(&self.processing_config, "render_contrast"),
@@ -1410,9 +1546,9 @@ pub const State = struct {
         try self.writeProcessSelectionDump(out);
         self.status = std.fmt.bufPrint(
             &self.process_status_buffer,
-            "Dumped {d} selections to server console",
+            "Wrote {d} frame positions to the log (the terminal, or logs/ for the app)",
             .{self.process_selection_count},
-        ) catch "Dumped selections to server console";
+        ) catch "Wrote the frame positions to the log";
     }
 
     pub fn addProcessSelection(self: *State, selection: ProcessSelection) !usize {
@@ -1522,13 +1658,19 @@ pub const State = struct {
         return true;
     }
 
-    pub fn rescaleProcessAutoSelections(self: *State, scale_percent: f64) void {
-        const scale = 1.0 + scale_percent / 100.0;
-        for (self.process_last_auto_frames[0..self.process_last_auto_count], 0..) |frame, index| {
-            self.process_selections[index] = selectionFromDetectedFrame(frame, scale, self.process_last_rotation);
+    /// Scale % moved from `from_percent` to `to_percent`: every frame there
+    /// is now, hand-placed or detected, grows or shrinks about its own
+    /// centre by the change, keeping its angle and turn.
+    pub fn rescaleProcessSelections(self: *State, from_percent: f64, to_percent: f64) void {
+        const ratio = (1.0 + to_percent / 100.0) / (1.0 + from_percent / 100.0);
+        for (self.process_selections[0..self.process_selection_count]) |*selection| {
+            const cx = selection.x + selection.w / 2.0;
+            const cy = selection.y + selection.h / 2.0;
+            selection.w *= ratio;
+            selection.h *= ratio;
+            selection.x = cx - selection.w / 2.0;
+            selection.y = cy - selection.h / 2.0;
         }
-        self.process_selection_count = self.process_last_auto_count;
-        self.process_active_selection = if (self.process_selection_count > 0) 0 else null;
     }
 
     pub fn processExportRects(self: State, out: *[64]processing_export.FrameRect) ![]processing_export.FrameRect {
@@ -1748,12 +1890,40 @@ pub const State = struct {
         };
         const original_name = std.fs.path.basename(path);
         try self.trash(allocator, io, path);
+        // Its sidecars go with it: its looks, saved frames, and export record.
+        for (scan_sidecar_suffixes) |suffix| {
+            const sidecar = try std.fmt.allocPrint(allocator, "{s}{s}", .{ path, suffix });
+            defer allocator.free(sidecar);
+            std.Io.Dir.cwd().access(io, sidecar, .{}) catch continue;
+            self.trash(allocator, io, sidecar) catch {};
+        }
         const message = std.fmt.bufPrint(
             &self.process_status_buffer,
             "Moved {s} to the Trash",
             .{original_name},
         ) catch "Moved the scan to the Trash";
         return try self.afterProcessingImageMutation(allocator, io, old_index, preview_size, message);
+    }
+
+    /// Moves the scan at `path` (one of `processing_images`), with its
+    /// sidecars, to the Trash; the current scan goes as
+    /// `trashCurrentProcessingImage` takes it.
+    pub fn trashScan(self: *State, allocator: std.mem.Allocator, io: std.Io, path: []const u8, preview_size: i64) !void {
+        if (self.currentProcessingImagePath()) |current| {
+            if (std.mem.eql(u8, current, path)) {
+                _ = try self.trashCurrentProcessingImage(allocator, io, preview_size);
+                return;
+            }
+        }
+        try self.trash(allocator, io, path);
+        for (scan_sidecar_suffixes) |suffix| {
+            const sidecar = try std.fmt.allocPrint(allocator, "{s}{s}", .{ path, suffix });
+            defer allocator.free(sidecar);
+            std.Io.Dir.cwd().access(io, sidecar, .{}) catch continue;
+            self.trash(allocator, io, sidecar) catch {};
+        }
+        self.status = std.fmt.bufPrint(&self.process_status_buffer, "Moved {s} to the Trash", .{std.fs.path.basename(path)}) catch "Moved the scan to the Trash";
+        try self.rescanProcessingImages(allocator, io);
     }
 
     pub fn deleteCurrentProcessingImage(
@@ -1769,176 +1939,17 @@ pub const State = struct {
         };
         const original_name = std.fs.path.basename(path);
         try std.Io.Dir.cwd().deleteFile(io, path);
+        for (scan_sidecar_suffixes) |suffix| {
+            const sidecar = try std.fmt.allocPrint(allocator, "{s}{s}", .{ path, suffix });
+            defer allocator.free(sidecar);
+            std.Io.Dir.cwd().deleteFile(io, sidecar) catch {};
+        }
         const message = std.fmt.bufPrint(
             &self.process_status_buffer,
             "Deleted {s}",
             .{original_name},
         ) catch "Deleted scan";
         return try self.afterProcessingImageMutation(allocator, io, old_index, preview_size, message);
-    }
-
-    pub fn galleryInfo(self: State) GalleryInfo {
-        const has_file = self.gallery_index < self.gallery_files.files.len;
-        return .{
-            .files = self.gallery_files.files,
-            .active_index = if (has_file) self.gallery_index else null,
-            .image_count = self.gallery_files.files.len,
-            .filename = if (has_file) self.gallery_files.files[self.gallery_index] else "",
-            .can_navigate = self.gallery_files.files.len > 0,
-            .status = self.status,
-        };
-    }
-
-    pub fn currentGalleryFileName(self: State) ?[]const u8 {
-        if (self.gallery_index >= self.gallery_files.files.len) return null;
-        return self.gallery_files.files[self.gallery_index];
-    }
-
-    pub fn refreshGalleryFiles(
-        self: *State,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-    ) !GalleryInfo {
-        const old_index = self.gallery_index;
-        var next = try processing_export.listGalleryFiles(allocator, io, self.processing.output_dir);
-        errdefer next.deinit(allocator);
-
-        self.acceptGalleryFiles(allocator, next, old_index);
-        return self.galleryInfo();
-    }
-
-    pub fn refreshGalleryFilesIfChanged(
-        self: *State,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-    ) !bool {
-        const old_index = self.gallery_index;
-        var next = try processing_export.listGalleryFiles(allocator, io, self.processing.output_dir);
-        errdefer next.deinit(allocator);
-        if (galleryFileListsEqual(self.gallery_files.files, next.files)) {
-            next.deinit(allocator);
-            return false;
-        }
-        self.acceptGalleryFiles(allocator, next, old_index);
-        return true;
-    }
-
-    pub fn refreshGalleryFilesPreservingStatus(
-        self: *State,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-    ) !bool {
-        const old_index = self.gallery_index;
-        var next = try processing_export.listGalleryFiles(allocator, io, self.processing.output_dir);
-        errdefer next.deinit(allocator);
-        if (galleryFileListsEqual(self.gallery_files.files, next.files)) {
-            next.deinit(allocator);
-            return false;
-        }
-        self.acceptGalleryFilesWithStatusPolicy(allocator, next, old_index, false);
-        return true;
-    }
-
-    fn acceptGalleryFiles(
-        self: *State,
-        allocator: std.mem.Allocator,
-        next: processing_export.GalleryFileList,
-        old_index: usize,
-    ) void {
-        self.acceptGalleryFilesWithStatusPolicy(allocator, next, old_index, true);
-    }
-
-    fn acceptGalleryFilesWithStatusPolicy(
-        self: *State,
-        allocator: std.mem.Allocator,
-        next: processing_export.GalleryFileList,
-        old_index: usize,
-        update_status: bool,
-    ) void {
-        self.gallery_files.deinit(allocator);
-        self.gallery_files = next;
-        if (self.gallery_files.files.len == 0) {
-            self.gallery_index = 0;
-            if (update_status) self.status = "No exports found";
-            return;
-        }
-
-        self.gallery_index = if (old_index < self.gallery_files.files.len) old_index else 0;
-        if (update_status) self.setGalleryCountStatus();
-    }
-
-    pub fn showGalleryImage(self: *State, index: usize) !GalleryInfo {
-        if (self.gallery_files.files.len == 0) {
-            self.gallery_index = 0;
-            self.status = "No exports found";
-            return self.galleryInfo();
-        }
-        if (index >= self.gallery_files.files.len) {
-            self.status = "Invalid index";
-            return error.InvalidGalleryImageIndex;
-        }
-        self.gallery_index = index;
-        self.setGalleryImageStatus();
-        return self.galleryInfo();
-    }
-
-    pub fn switchPreviousGalleryImage(self: *State) !GalleryInfo {
-        const count = self.gallery_files.files.len;
-        if (count == 0) {
-            self.gallery_index = 0;
-            self.status = "No exports found";
-            return self.galleryInfo();
-        }
-        const index = if (self.gallery_index > 0) self.gallery_index - 1 else count - 1;
-        return try self.showGalleryImage(index);
-    }
-
-    pub fn switchNextGalleryImage(self: *State) !GalleryInfo {
-        const count = self.gallery_files.files.len;
-        if (count == 0) {
-            self.gallery_index = 0;
-            self.status = "No exports found";
-            return self.galleryInfo();
-        }
-        const index = if (self.gallery_index < count - 1) self.gallery_index + 1 else 0;
-        return try self.showGalleryImage(index);
-    }
-
-    pub fn trashCurrentGalleryFile(
-        self: *State,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-    ) !processing_export.GalleryMutation {
-        const name = self.currentGalleryFileName() orelse {
-            self.status = "No exports found";
-            return error.NoGalleryFileSelected;
-        };
-        return self.trashGalleryFileByName(allocator, io, name);
-    }
-
-    pub fn trashGalleryFileByName(
-        self: *State,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        name: []const u8,
-    ) !processing_export.GalleryMutation {
-        var mutation = try processing_export.trashGalleryFile(allocator, io, self.processing.output_dir, name, self.trash);
-        errdefer mutation.deinit(allocator);
-        _ = try self.refreshGalleryFiles(allocator, io);
-        self.status = std.fmt.bufPrint(&self.gallery_status_buffer, "{s}", .{mutation.message}) catch "Moved the frame to the Trash";
-        return mutation;
-    }
-
-    pub fn deleteGalleryFileByName(
-        self: *State,
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        name: []const u8,
-    ) !processing_export.GalleryMutation {
-        var mutation = try processing_export.deleteGalleryFile(allocator, io, self.processing.output_dir, name);
-        errdefer mutation.deinit(allocator);
-        _ = try self.refreshGalleryFiles(allocator, io);
-        return mutation;
     }
 
     pub fn processingNavigationInfo(self: State) ProcessNavigationInfo {
@@ -2082,7 +2093,7 @@ pub const State = struct {
         }
     }
 
-    fn currentProcessingImagePath(self: State) ?[]const u8 {
+    pub fn currentProcessingImagePath(self: State) ?[]const u8 {
         if (self.processing.image_idx >= self.processing_images.paths.len) return null;
         return self.processing_images.paths[self.processing.image_idx];
     }
@@ -2101,22 +2112,157 @@ pub const State = struct {
         @memcpy(self.process_frame_adjustments[0..count], loaded[0..count]);
         @memcpy(self.process_adjustments_path[0..path.len], path);
         self.process_adjustments_path_len = path.len;
+        self.folder_look = processing_frame_adjust.loadFolderLook(allocator, io, path) catch .{};
+        self.folder_look_dirty = false;
+        self.look_history = .{};
+        self.pinned_look = null;
         self.frame_view_index = 0;
     }
 
-    /// Writes the frames' looks beside their image, if they changed.
+    /// Writes the frames' looks beside their image, and the folder's look
+    /// in its folder, if they changed.
     pub fn saveFrameAdjustments(self: *State, allocator: std.mem.Allocator, io: std.Io) !void {
-        if (!self.process_adjustments_dirty or self.process_adjustments_path_len == 0) return;
-        try processing_frame_adjust.save(allocator, io, self.process_adjustments_path[0..self.process_adjustments_path_len], &self.process_frame_adjustments);
-        self.process_adjustments_dirty = false;
+        if (self.process_adjustments_path_len == 0) return;
+        const path = self.process_adjustments_path[0..self.process_adjustments_path_len];
+        if (self.process_adjustments_dirty) {
+            try processing_frame_adjust.save(allocator, io, path, &self.process_frame_adjustments);
+            self.process_adjustments_dirty = false;
+        }
+        if (self.folder_look_dirty) {
+            try processing_frame_adjust.saveFolderLook(allocator, io, path, self.folder_look);
+            self.folder_look_dirty = false;
+        }
     }
 
-    /// The settings a frame renders with: processing.toml's under its own.
+    /// Pins the shown frame's look as it renders now, as the reference to
+    /// compare its edits with.
+    pub fn pinLook(self: *State) void {
+        if (self.process_selection_count == 0) return;
+        const index = @min(self.frame_view_index, self.process_selection_count - 1);
+        self.pinned_look = .{ .frame = index, .generation = self.processing_generation, .options = self.frameRenderOptions(index) };
+    }
+
+    /// The pinned look, while the frame it was pinned on is shown.
+    pub fn pinnedLookShown(self: *const State) ?PinnedLook {
+        const pin = self.pinned_look orelse return null;
+        if (pin.frame != self.frame_view_index or pin.generation != self.processing_generation) return null;
+        return pin;
+    }
+
+    /// The loaded positive is a camera raw: scene light, with a look of
+    /// its own to start from.
+    pub fn positiveSceneLinear(self: *const State) bool {
+        return codecs.sceneLinear(self.processing.input_path);
+    }
+
+    pub fn looksUnsaved(self: *const State) bool {
+        return self.process_adjustments_dirty or self.folder_look_dirty;
+    }
+
+    /// The settings a frame renders with: processing.toml's, the folder's
+    /// look over them, the frame's own over that.
     pub fn frameRenderOptions(self: *const State, index: usize) processing_render.RenderToDisplayOptions {
         var buffer: [processing_config.max_entries]processing_config.Override = undefined;
         const base = self.processing_config.overrides(&buffer);
         const adjustments = self.process_frame_adjustments[0..@min(self.process_selection_count, self.process_frame_adjustments.len)];
-        return processing_workflow.frameRenderOptions(null, base, adjustments, index);
+        if (self.collection == .positives) return processing_workflow.positiveRenderOptions(null, base, self.folder_look, adjustments, index, self.positiveSceneLinear());
+        return processing_workflow.layeredRenderOptions(null, base, self.folder_look, adjustments, index, null);
+    }
+
+    /// The frame one look down from the one being edited: without its own
+    /// look, or, editing the folder's, with processing.toml's alone.
+    pub fn beforeRenderOptions(self: *const State) processing_render.RenderToDisplayOptions {
+        var buffer: [processing_config.max_entries]processing_config.Override = undefined;
+        const base = self.processing_config.overrides(&buffer);
+        const folder: ?processing_frame_adjust.Adjustments = if (self.look_target == .frame) self.folder_look else null;
+        if (self.collection == .positives) return processing_workflow.positiveRenderOptions(null, base, folder, &.{}, 0, self.positiveSceneLinear());
+        return processing_workflow.layeredRenderOptions(null, base, folder, &.{}, 0, null);
+    }
+
+    /// The look the Frame view's settings change: the frame's own, or the
+    /// folder's.
+    pub fn lookAdjustments(self: *State, index: usize) *processing_frame_adjust.Adjustments {
+        return switch (self.look_target) {
+            .frame => &self.process_frame_adjustments[@min(index, self.process_frame_adjustments.len - 1)],
+            .folder => &self.folder_look,
+        };
+    }
+
+    pub fn lookAdjustmentsConst(self: *const State, index: usize) *const processing_frame_adjust.Adjustments {
+        return switch (self.look_target) {
+            .frame => &self.process_frame_adjustments[@min(index, self.process_frame_adjustments.len - 1)],
+            .folder => &self.folder_look,
+        };
+    }
+
+    pub fn markLookDirty(self: *State) void {
+        switch (self.look_target) {
+            .frame => self.process_adjustments_dirty = true,
+            .folder => self.folder_look_dirty = true,
+        }
+    }
+
+    /// A setting's value in the look being edited: its own, else the layer
+    /// under it (the folder's under a frame's), else processing.toml's.
+    pub fn lookSetting(self: *const State, index: usize, key: processing_frame_adjust.Key) f64 {
+        if (self.lookAdjustmentsConst(index).get(key)) |value| return value;
+        if (key == .look_mix) return 1.0;
+        if (self.look_target == .frame) {
+            if (self.folder_look.get(key)) |value| return value;
+        }
+        // Positives start from As Shot, not processing.toml's look.
+        if (self.collection == .positives) {
+            if (processing_looks.asShot(self.positiveSceneLinear()).adjustments().get(key)) |value| return value;
+        }
+        return self.configSetting(key);
+    }
+
+    /// Where a setting of the look being edited comes from.
+    pub fn lookSource(self: *const State, index: usize, key: processing_frame_adjust.Key) LookSource {
+        if (self.lookAdjustmentsConst(index).get(key) != null) return if (self.look_target == .frame) .frame else .folder;
+        if (self.look_target == .frame and self.folder_look.get(key) != null) return .folder;
+        return .default;
+    }
+
+    pub fn setLookSetting(self: *State, index: usize, key: processing_frame_adjust.Key, value: ?f64) void {
+        self.lookAdjustments(index).set(key, value);
+        self.markLookDirty();
+    }
+
+    /// Records a settled change to the look being edited for undo: called
+    /// every frame; a change counts once the mouse is up.
+    pub fn trackLookEdits(self: *State, mouse_down: bool) void {
+        const target = self.lookEditTarget();
+        const current = self.lookAdjustmentsConst(self.frame_view_index).*;
+        const history = &self.look_history;
+        if (!std.meta.eql(history.target, target)) {
+            history.target = target;
+            history.committed = current;
+            return;
+        }
+        if (mouse_down or std.meta.eql(history.committed.values, current.values)) return;
+        history.push(.{ .target = target, .before = history.committed, .after = current });
+        history.committed = current;
+    }
+
+    /// Undoes (or redoes) the last change to the look being edited; false
+    /// when there is none.
+    pub fn undoLook(self: *State, redo: bool) bool {
+        const target = self.lookEditTarget();
+        const edit = self.look_history.take(target, redo) orelse return false;
+        const look = if (redo) edit.after else edit.before;
+        self.lookAdjustments(self.frame_view_index).* = look;
+        self.markLookDirty();
+        self.look_history.target = target;
+        self.look_history.committed = look;
+        return true;
+    }
+
+    fn lookEditTarget(self: *const State) LookHistory.Target {
+        return switch (self.look_target) {
+            .frame => .{ .frame = self.frame_view_index },
+            .folder => .folder,
+        };
     }
 
     /// A setting's value in processing.toml, else its built-in default.
@@ -2165,31 +2311,6 @@ pub const State = struct {
         if (generation != self.processing_generation) return false;
         const active_path = self.currentProcessingImagePath() orelse return false;
         return std.mem.eql(u8, active_path, path) and std.mem.eql(u8, self.processing.input_path, path);
-    }
-
-    fn setGalleryCountStatus(self: *State) void {
-        const count = self.gallery_files.files.len;
-        if (count == 0) {
-            self.status = "No exports found";
-            return;
-        }
-        self.status = std.fmt.bufPrint(
-            &self.process_status_buffer,
-            "{d} exported frame{s}",
-            .{ count, if (count == 1) "" else "s" },
-        ) catch "Exports found";
-    }
-
-    fn setGalleryImageStatus(self: *State) void {
-        const name = self.currentGalleryFileName() orelse {
-            self.status = "No exports found";
-            return;
-        };
-        self.status = std.fmt.bufPrint(
-            &self.process_status_buffer,
-            "{d}/{d}: {s}",
-            .{ self.gallery_index + 1, self.gallery_files.files.len, name },
-        ) catch name;
     }
 
     fn afterProcessingImageMutation(
@@ -2292,14 +2413,6 @@ fn processingConfigFloat(loaded: *const processing_config.LoadedConfig, name: []
     return default.asFloat();
 }
 
-fn galleryFileListsEqual(lhs: []const []const u8, rhs: []const []const u8) bool {
-    if (lhs.len != rhs.len) return false;
-    for (lhs, rhs) |a, b| {
-        if (!std.mem.eql(u8, a, b)) return false;
-    }
-    return true;
-}
-
 fn processingCustomStock(
     loaded: *const processing_config.LoadedConfig,
     name: []const u8,
@@ -2333,7 +2446,100 @@ fn scanModeFromBackendKind(kind: scanner_contracts.ScanKind) ScanMode {
     };
 }
 
-fn selectionFromDetectedFrame(frame: processing_frames.FrameRect, scale: f64, rotation: i32) ProcessSelection {
+pub const LookTarget = enum { frame, folder };
+
+pub const Collection = enum { scans, positives };
+
+/// The files of `files` that still exist, as an image list.
+fn existingFiles(allocator: std.mem.Allocator, io: std.Io, files: []const []const u8) !tiff.ImageList {
+    var kept: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (kept.items) |path| allocator.free(path);
+        kept.deinit(allocator);
+    }
+    for (files) |file| {
+        std.Io.Dir.cwd().access(io, file, .{}) catch continue;
+        try kept.append(allocator, try allocator.dupe(u8, file));
+    }
+    return .{ .paths = try kept.toOwnedSlice(allocator) };
+}
+
+pub const LookSource = enum { frame, folder, default };
+
+/// A frame's look kept as a reference: the settings it rendered with when
+/// pinned, whatever its look has become since.
+pub const PinnedLook = struct {
+    frame: usize,
+    generation: usize,
+    options: processing_render.RenderToDisplayOptions,
+};
+
+/// Undo and redo of look edits, kept apart per frame and for the folder's
+/// look: Cmd+Z undoes the last change to the look being edited.
+pub const LookHistory = struct {
+    pub const Target = union(enum) { frame: usize, folder };
+    pub const Edit = struct {
+        target: Target,
+        before: processing_frame_adjust.Adjustments,
+        after: processing_frame_adjust.Adjustments,
+    };
+    const depth = 96;
+
+    undo: [depth]Edit = undefined,
+    undo_len: usize = 0,
+    redo: [depth]Edit = undefined,
+    redo_len: usize = 0,
+    /// The look as last recorded, for the target edited last.
+    target: ?Target = null,
+    committed: processing_frame_adjust.Adjustments = .{},
+
+    fn push(self: *LookHistory, edit: Edit) void {
+        if (self.undo_len == depth) {
+            std.mem.copyForwards(Edit, self.undo[0 .. depth - 1], self.undo[1..depth]);
+            self.undo_len -= 1;
+        }
+        self.undo[self.undo_len] = edit;
+        self.undo_len += 1;
+        // A new change drops the target's redos.
+        removeTarget(&self.redo, &self.redo_len, edit.target);
+    }
+
+    /// The target's last edit off the undo (or redo) list, onto the other.
+    fn take(self: *LookHistory, target: Target, redo: bool) ?Edit {
+        const from = if (redo) &self.redo else &self.undo;
+        const from_len = if (redo) &self.redo_len else &self.undo_len;
+        const to = if (redo) &self.undo else &self.redo;
+        const to_len = if (redo) &self.undo_len else &self.redo_len;
+        var index = from_len.*;
+        while (index > 0) {
+            index -= 1;
+            if (!std.meta.eql(from[index].target, target)) continue;
+            const edit = from[index];
+            std.mem.copyForwards(Edit, from[index .. from_len.* - 1], from[index + 1 .. from_len.*]);
+            from_len.* -= 1;
+            if (to_len.* == depth) {
+                std.mem.copyForwards(Edit, to[0 .. depth - 1], to[1..depth]);
+                to_len.* -= 1;
+            }
+            to[to_len.*] = edit;
+            to_len.* += 1;
+            return edit;
+        }
+        return null;
+    }
+
+    fn removeTarget(list: *[depth]Edit, len: *usize, target: Target) void {
+        var kept: usize = 0;
+        for (list[0..len.*]) |edit| {
+            if (std.meta.eql(edit.target, target)) continue;
+            list[kept] = edit;
+            kept += 1;
+        }
+        len.* = kept;
+    }
+};
+
+pub fn selectionFromDetectedFrame(frame: processing_frames.FrameRect, scale: f64, rotation: i32) ProcessSelection {
     return .{
         .x = frame.cx - (frame.w * scale) / 2.0,
         .y = frame.cy - (frame.h * scale) / 2.0,
@@ -2715,7 +2921,7 @@ test "native UI cancellation does not corrupt queued scanner command ownership" 
     try expectPendingScan(scan_state, "/tmp/scan-cancel.tiff");
 }
 
-test "native UI processing and gallery transitions are headless state changes" {
+test "native UI processing transitions are headless state changes" {
     var state = State.init("scans", "frames", 4);
     defer state.deinit(std.testing.allocator);
     const allocator = std.testing.allocator;
@@ -2759,10 +2965,6 @@ test "native UI processing and gallery transitions are headless state changes" {
     state.setProcessingProgress("Exporting frame 1/1");
     try std.testing.expectEqualStrings("Exporting frame 1/1", state.processing.progress);
     try std.testing.expectEqualStrings("Exporting frame 1/1", state.status);
-
-    state.show(.gallery);
-    try std.testing.expectEqual(View.gallery, state.active_view);
-    try std.testing.expectEqualStrings("Gallery", std.mem.span(state.activeTitleZ()));
 }
 
 test "native Scan numbering resumes after existing scans and never moves backwards" {
@@ -3067,11 +3269,15 @@ test "native UI auto-detect selections mirror extract_ui export geometry" {
     try std.testing.expectApproxEqAbs(10.0, export_rects[0].angle, 0.0000001);
     try std.testing.expectEqual(@as(i32, 90), export_rects[0].rotation);
 
-    state.rescaleProcessAutoSelections(0.0);
-    try std.testing.expectApproxEqAbs(80.0, state.process_selections[0].x, 0.0);
-    try std.testing.expectApproxEqAbs(70.0, state.process_selections[0].y, 0.0);
-    try std.testing.expectApproxEqAbs(40.0, state.process_selections[0].w, 0.0);
+    // Scale % grows the frames there are about their centres, keeping
+    // their turn: 0 to 1 % is 1.01 times.
+    const before = state.process_selections[0];
+    state.rescaleProcessSelections(0.0, 1.0);
+    try std.testing.expectApproxEqAbs(before.w * 1.01, state.process_selections[0].w, 1e-9);
+    try std.testing.expectApproxEqAbs(before.x + before.w / 2.0, state.process_selections[0].x + state.process_selections[0].w / 2.0, 1e-9);
     try std.testing.expectEqual(@as(i32, 90), state.process_selections[0].rotation);
+    state.rescaleProcessSelections(1.0, 0.0);
+    try std.testing.expectApproxEqAbs(before.w, state.process_selections[0].w, 1e-9);
 
     state.processing.rebate_rect = .{ .x = 268.0, .y = 52.0, .w = 24.0, .h = 16.0, .angle = 0.25 };
     state.processing.dmin = .{ 0.1, 0.2, 0.3 };
@@ -3083,9 +3289,9 @@ test "native UI auto-detect selections mirror extract_ui export geometry" {
     try std.testing.expect(state.processing.rebate_rect != null);
     try std.testing.expect(state.processing.dmin != null);
 
-    state.rescaleProcessAutoSelections(0.0);
-    try std.testing.expectEqual(@as(usize, 2), state.process_selection_count);
-    try std.testing.expectEqual(@as(?usize, 0), state.process_active_selection);
+    // After Clear there is nothing to scale: Scale % never brings frames back.
+    state.rescaleProcessSelections(0.0, 1.0);
+    try std.testing.expectEqual(@as(usize, 0), state.process_selection_count);
 
     state.clearProcessingImageSelections();
     try std.testing.expectEqual(@as(usize, 0), state.process_selection_count);
@@ -3114,7 +3320,7 @@ test "native Process dump selections formats diagnostics and status without muta
     ,
         empty_buffer.items,
     );
-    try std.testing.expectEqualStrings("Dumped 0 selections to server console", empty.status);
+    try std.testing.expectEqualStrings("Wrote 0 frame positions to the log (the terminal, or logs/ for the app)", empty.status);
 
     var state = State.init("scans", "frames", 0);
     defer state.deinit(allocator);
@@ -3139,7 +3345,7 @@ test "native Process dump selections formats diagnostics and status without muta
     );
     try std.testing.expectEqual(@as(usize, 2), state.process_selection_count);
     try std.testing.expectEqual(@as(?usize, 1), state.process_active_selection);
-    try std.testing.expectEqualStrings("Dumped 2 selections to server console", state.status);
+    try std.testing.expectEqualStrings("Wrote 2 frame positions to the log (the terminal, or logs/ for the app)", state.status);
 }
 
 test "native UI manual process selection list mirrors extract_ui add remove semantics" {
@@ -3346,6 +3552,10 @@ test "native UI scan trash and delete mirror extract_ui image recovery" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.tif", .data = fixture });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.tif", .data = fixture });
+    // Sidecars that belong to each scan.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.tif.adjust.json", .data = "{\"frames\": []}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.tif.frames.json", .data = "{}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.tif.adjust.json", .data = "{\"frames\": []}" });
     try tmp.dir.createDir(std.testing.io, ".trash", .default_dir);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".trash/a.tif", .data = "" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".trash/a_1.tif", .data = "" });
@@ -3366,6 +3576,8 @@ test "native UI scan trash and delete mirror extract_ui image recovery" {
     try std.testing.expectEqualStrings("b.tif", std.fs.path.basename(state.processing.input_path));
     try tmp.dir.access(std.testing.io, ".trash/a_2.tif", .{});
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "a.tif", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "a.tif.adjust.json", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "a.tif.frames.json", .{}));
 
     const deleted = try state.deleteCurrentProcessingImage(allocator, std.testing.io, 8192);
     try std.testing.expectEqualStrings("Deleted b.tif", deleted.message);
@@ -3374,84 +3586,7 @@ test "native UI scan trash and delete mirror extract_ui image recovery" {
     try std.testing.expectEqualStrings("", state.processing.input_path);
     try std.testing.expectEqualStrings("Deleted b.tif", state.status);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "b.tif", .{}));
-}
-
-test "native UI gallery handoff mirrors browser list navigation and mutations" {
-    const allocator = std.testing.allocator;
-
-    var missing = State.init("scans", ".zig-cache/tmp/cerealgrain-gallery-state-missing", 0);
-    defer missing.deinit(allocator);
-    var info = try missing.refreshGalleryFiles(allocator, std.testing.io);
-    try std.testing.expectEqual(@as(usize, 0), info.image_count);
-    try std.testing.expect(info.active_index == null);
-    try std.testing.expect(!info.can_navigate);
-    try std.testing.expectEqualStrings("No exports found", info.status);
-    try std.testing.expectError(error.NoGalleryFileSelected, missing.trashCurrentGalleryFile(allocator, std.testing.io));
-    try std.testing.expectEqualStrings("No exports found", missing.status);
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.tif", .data = "" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.TIFF", .data = "" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "" });
-    try tmp.dir.createDir(std.testing.io, ".trash", .default_dir);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".trash/b.TIFF", .data = "" });
-
-    const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
-    defer allocator.free(dir_path);
-    var state = State.init("scans", dir_path, 0);
-    defer state.deinit(allocator);
-    state.trash = trash_files.moveBeside;
-
-    info = try state.refreshGalleryFiles(allocator, std.testing.io);
-    try std.testing.expectEqual(@as(usize, 2), info.image_count);
-    try std.testing.expectEqual(@as(?usize, 0), info.active_index);
-    try std.testing.expectEqualStrings("a.tif", info.filename);
-    try std.testing.expectEqualStrings("2 exported frames", info.status);
-    try std.testing.expectEqualStrings("a.tif", state.gallery_files.files[0]);
-    try std.testing.expectEqualStrings("b.TIFF", state.gallery_files.files[1]);
-
-    info = try state.showGalleryImage(1);
-    try std.testing.expectEqual(@as(?usize, 1), info.active_index);
-    try std.testing.expectEqualStrings("b.TIFF", info.filename);
-    try std.testing.expectEqualStrings("2/2: b.TIFF", info.status);
-
-    info = try state.switchNextGalleryImage();
-    try std.testing.expectEqual(@as(?usize, 0), info.active_index);
-    try std.testing.expectEqualStrings("a.tif", info.filename);
-    info = try state.switchPreviousGalleryImage();
-    try std.testing.expectEqual(@as(?usize, 1), info.active_index);
-    try std.testing.expectEqualStrings("b.TIFF", info.filename);
-
-    var trashed = try state.trashCurrentGalleryFile(allocator, std.testing.io);
-    defer trashed.deinit(allocator);
-    try std.testing.expectEqualStrings("Moved b.TIFF to the Trash", trashed.message);
-    try tmp.dir.access(std.testing.io, ".trash/b_1.TIFF", .{});
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "b.TIFF", .{}));
-    info = state.galleryInfo();
-    try std.testing.expectEqual(@as(?usize, 0), info.active_index);
-    try std.testing.expectEqual(@as(usize, 1), info.image_count);
-    try std.testing.expectEqualStrings("a.tif", info.filename);
-    try std.testing.expectEqualStrings("Moved b.TIFF to the Trash", info.status);
-
-    var deleted = try state.deleteGalleryFileByName(allocator, std.testing.io, "a.tif");
-    defer deleted.deinit(allocator);
-    try std.testing.expectEqualStrings("Deleted a.tif", deleted.message);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "a.tif", .{}));
-    info = state.galleryInfo();
-    try std.testing.expectEqual(@as(usize, 0), info.image_count);
-    try std.testing.expect(info.active_index == null);
-    try std.testing.expectEqualStrings("No exports found", info.status);
-
-    state.status = "unchanged";
-    try std.testing.expect(!(try state.refreshGalleryFilesIfChanged(allocator, std.testing.io)));
-    try std.testing.expectEqualStrings("unchanged", state.status);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "c.tif", .data = "" });
-    try std.testing.expect(try state.refreshGalleryFilesIfChanged(allocator, std.testing.io));
-    info = state.galleryInfo();
-    try std.testing.expectEqual(@as(usize, 1), info.image_count);
-    try std.testing.expectEqualStrings("c.tif", info.filename);
-    try std.testing.expectEqualStrings("1 exported frame", info.status);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "b.tif.adjust.json", .{}));
 }
 
 test "native UI preview status follows scanner backend events headlessly" {
@@ -4017,4 +4152,54 @@ test "auto-detect over hand frames can be undone, and saved frames replace only 
     try std.testing.expect(std.mem.startsWith(u8, state.status, "Detected frames are not saved yet"));
     try std.testing.expect(state.undoProcessSelections());
     try std.testing.expectEqual(@as(f64, 75), state.process_selections[0].x);
+}
+
+test "look edits undo and redo per frame and for the folder's look, and each setting knows its layer" {
+    var state = State{};
+    state.process_selection_count = 2;
+    state.trackLookEdits(false);
+    state.setLookSetting(0, .render_contrast, 1.5);
+    state.trackLookEdits(true);
+    try std.testing.expectEqual(@as(usize, 0), state.look_history.undo_len);
+    state.trackLookEdits(false);
+    state.setLookSetting(0, .render_contrast, 1.8);
+    state.trackLookEdits(false);
+    state.frame_view_index = 1;
+    state.trackLookEdits(false);
+    state.setLookSetting(1, .exposure_compensation, 1.0);
+    state.trackLookEdits(false);
+
+    // Undo on frame 1 takes frame 1's change alone.
+    try std.testing.expect(state.undoLook(false));
+    try std.testing.expectEqual(@as(?f64, null), state.process_frame_adjustments[1].get(.exposure_compensation));
+    try std.testing.expectEqual(@as(?f64, 1.8), state.process_frame_adjustments[0].get(.render_contrast));
+    try std.testing.expect(state.undoLook(true));
+    try std.testing.expectEqual(@as(?f64, 1.0), state.process_frame_adjustments[1].get(.exposure_compensation));
+
+    state.frame_view_index = 0;
+    state.trackLookEdits(false);
+    try std.testing.expect(state.undoLook(false));
+    try std.testing.expectEqual(@as(?f64, 1.5), state.process_frame_adjustments[0].get(.render_contrast));
+    try std.testing.expect(state.undoLook(false));
+    try std.testing.expectEqual(@as(?f64, null), state.process_frame_adjustments[0].get(.render_contrast));
+    try std.testing.expect(!state.undoLook(false));
+    try std.testing.expect(state.undoLook(true));
+    try std.testing.expectEqual(@as(?f64, 1.5), state.process_frame_adjustments[0].get(.render_contrast));
+
+    // The folder's look: its own history, and the layer under each frame.
+    state.look_target = .folder;
+    state.trackLookEdits(false);
+    state.setLookSetting(0, .render_contrast, 2.0);
+    state.trackLookEdits(false);
+    try std.testing.expect(state.folder_look_dirty);
+    state.look_target = .frame;
+    try std.testing.expectEqual(LookSource.frame, state.lookSource(0, .render_contrast));
+    try std.testing.expectEqual(@as(f64, 1.5), state.lookSetting(0, .render_contrast));
+    try std.testing.expectEqual(LookSource.folder, state.lookSource(1, .render_contrast));
+    try std.testing.expectEqual(@as(f64, 2.0), state.lookSetting(1, .render_contrast));
+    try std.testing.expectEqual(LookSource.default, state.lookSource(1, .dye_crosstalk));
+    state.look_target = .folder;
+    state.trackLookEdits(false);
+    try std.testing.expect(state.undoLook(false));
+    try std.testing.expect(state.folder_look.isEmpty());
 }

@@ -410,6 +410,7 @@ pub const Roll = struct {
                 .rebate_rect = rebate_rect,
                 .config_overrides = overrides,
                 .frame_adjustments = adjustments,
+                .folder_look = try frame_adjust.loadFolderLook(allocator, io, strip_path),
                 .invert_request = options.invert_request,
                 .progress_sink = options.progress_sink,
             });
@@ -437,25 +438,7 @@ pub const Roll = struct {
     /// then on its exports use them instead of detection. Delete the file
     /// to go back to detected frames.
     pub fn saveFraming(self: *const Roll, io: std.Io, strip_path: []const u8, framing: Framing) !void {
-        if (framing.frames.len == 0) return Error.InvalidFraming;
-        var out = std.array_list.Managed(u8).init(self.allocator);
-        defer out.deinit();
-        try out.appendSlice("{\n  \"frames\": [");
-        for (framing.frames, 0..) |frame, index| {
-            try out.print("{s}\n    {{\"cx\": {d}, \"cy\": {d}, \"w\": {d}, \"h\": {d}, \"angle_deg\": {d}, \"rotation\": {d}}}", .{
-                if (index == 0) "" else ",", frame.cx, frame.cy, frame.w, frame.h, frame.angle, frame.rotation,
-            });
-        }
-        try out.appendSlice("\n  ],\n  \"rebate\": ");
-        if (framing.rebate) |r| {
-            try out.print("{{\"x\": {d}, \"y\": {d}, \"w\": {d}, \"h\": {d}, \"angle_rad\": {d}}}", .{ r.x, r.y, r.w, r.h, r.angle });
-        } else {
-            try out.appendSlice("null");
-        }
-        try out.appendSlice("\n}\n");
-        const framing_path = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ strip_path, framing_suffix });
-        defer self.allocator.free(framing_path);
-        try writeFileAtomic(self.allocator, io, framing_path, out.items);
+        return saveFramingFile(self.allocator, io, strip_path, framing);
     }
 
     fn fullResolutionFrame(self: *const Roll, frame: frames.FrameRect, to_full: f64) FrameRect {
@@ -592,38 +575,7 @@ pub const Roll = struct {
     }
 
     pub fn loadFraming(self: *const Roll, io: std.Io, strip_path: []const u8) !?OwnedFraming {
-        const allocator = self.allocator;
-        const framing_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ strip_path, framing_suffix });
-        defer allocator.free(framing_path);
-        const text = std.Io.Dir.cwd().readFileAlloc(io, framing_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        defer allocator.free(text);
-        const parsed = std.json.parseFromSlice(FramingJson, allocator, text, .{ .ignore_unknown_fields = true }) catch
-            return Error.InvalidFraming;
-        defer parsed.deinit();
-        const f = parsed.value;
-        if (f.frames.len == 0) return Error.InvalidFraming;
-        const rects = try allocator.alloc(export_pipeline.FrameRect, f.frames.len);
-        errdefer allocator.free(rects);
-        for (f.frames, rects) |frame, *rect| {
-            if (!positiveFinite(frame.w) or !positiveFinite(frame.h) or !std.math.isFinite(frame.cx) or
-                !std.math.isFinite(frame.cy) or !std.math.isFinite(frame.angle_deg) or !validRotation(frame.rotation))
-            {
-                return Error.InvalidFraming;
-            }
-            rect.* = .{ .cx = frame.cx, .cy = frame.cy, .w = frame.w, .h = frame.h, .angle = frame.angle_deg, .rotation = frame.rotation };
-        }
-        const rebate: ?frames.RebateOriginRect = if (f.rebate) |r| blk: {
-            if (!positiveFinite(r.w) or !positiveFinite(r.h) or !std.math.isFinite(r.x) or
-                !std.math.isFinite(r.y) or !std.math.isFinite(r.angle_rad))
-            {
-                return Error.InvalidFraming;
-            }
-            break :blk .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h, .angle = r.angle_rad };
-        } else null;
-        return .{ .frames = rects, .rebate = rebate, .hash = std.hash.Wyhash.hash(0, text) };
+        return loadFramingFile(self.allocator, io, strip_path);
     }
 
     /// Deletes the files an earlier run exported for this strip, as listed
@@ -1054,6 +1006,67 @@ pub const RebateOriginRect = frames.RebateOriginRect;
 
 /// Frames placed by hand for a strip, in full-resolution scan pixels. A strip
 /// with a framing file is exported with these instead of detected frames.
+/// Saves hand-placed frames for a scan (`<scan>.frames.json`), a roll
+/// strip or any other: they replace its detected frames when it is opened,
+/// and a roll strip's exports use them. Delete the file to go back to
+/// detected frames.
+pub fn saveFramingFile(allocator: std.mem.Allocator, io: std.Io, strip_path: []const u8, framing: Framing) !void {
+    if (framing.frames.len == 0) return Error.InvalidFraming;
+    var out = std.array_list.Managed(u8).init(allocator);
+    defer out.deinit();
+    try out.appendSlice("{\n  \"frames\": [");
+    for (framing.frames, 0..) |frame, index| {
+        try out.print("{s}\n    {{\"cx\": {d}, \"cy\": {d}, \"w\": {d}, \"h\": {d}, \"angle_deg\": {d}, \"rotation\": {d}}}", .{
+            if (index == 0) "" else ",", frame.cx, frame.cy, frame.w, frame.h, frame.angle, frame.rotation,
+        });
+    }
+    try out.appendSlice("\n  ],\n  \"rebate\": ");
+    if (framing.rebate) |r| {
+        try out.print("{{\"x\": {d}, \"y\": {d}, \"w\": {d}, \"h\": {d}, \"angle_rad\": {d}}}", .{ r.x, r.y, r.w, r.h, r.angle });
+    } else {
+        try out.appendSlice("null");
+    }
+    try out.appendSlice("\n}\n");
+    const framing_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ strip_path, framing_suffix });
+    defer allocator.free(framing_path);
+    try writeFileAtomic(allocator, io, framing_path, out.items);
+}
+
+/// The frames saved for a scan, or null when it has none.
+pub fn loadFramingFile(allocator: std.mem.Allocator, io: std.Io, strip_path: []const u8) !?OwnedFraming {
+    const framing_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ strip_path, framing_suffix });
+    defer allocator.free(framing_path);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, framing_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer allocator.free(text);
+    const parsed = std.json.parseFromSlice(FramingJson, allocator, text, .{ .ignore_unknown_fields = true }) catch
+        return Error.InvalidFraming;
+    defer parsed.deinit();
+    const f = parsed.value;
+    if (f.frames.len == 0) return Error.InvalidFraming;
+    const rects = try allocator.alloc(export_pipeline.FrameRect, f.frames.len);
+    errdefer allocator.free(rects);
+    for (f.frames, rects) |frame, *rect| {
+        if (!positiveFinite(frame.w) or !positiveFinite(frame.h) or !std.math.isFinite(frame.cx) or
+            !std.math.isFinite(frame.cy) or !std.math.isFinite(frame.angle_deg) or !validRotation(frame.rotation))
+        {
+            return Error.InvalidFraming;
+        }
+        rect.* = .{ .cx = frame.cx, .cy = frame.cy, .w = frame.w, .h = frame.h, .angle = frame.angle_deg, .rotation = frame.rotation };
+    }
+    const rebate: ?frames.RebateOriginRect = if (f.rebate) |r| blk: {
+        if (!positiveFinite(r.w) or !positiveFinite(r.h) or !std.math.isFinite(r.x) or
+            !std.math.isFinite(r.y) or !std.math.isFinite(r.angle_rad))
+        {
+            return Error.InvalidFraming;
+        }
+        break :blk .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h, .angle = r.angle_rad };
+    } else null;
+    return .{ .frames = rects, .rebate = rebate, .hash = std.hash.Wyhash.hash(0, text) };
+}
+
 pub const Framing = struct {
     frames: []const export_pipeline.FrameRect,
     /// Where to measure Dmin; null uses the detected rebate, else the roll's.
@@ -1199,6 +1212,73 @@ pub fn rebateClearOfFrames(rebate: frames.RebateOriginRect, rects: []const Frame
     }, radian_frames[0..rects.len]);
 }
 
+/// What a strip's last export wrote, from its `.processed.json`.
+pub const ExportRecord = struct {
+    /// How many frames the export wrote.
+    frames: usize,
+    /// The files it wrote, in the roll's frames folder: each frame's
+    /// positive, and its other variants and print copies when asked for.
+    files: [][]u8,
+    /// Frames with Newton's rings, numbered from 1.
+    newton_rings: []usize,
+
+    pub fn deinit(self: ExportRecord, allocator: std.mem.Allocator) void {
+        for (self.files) |file| allocator.free(file);
+        allocator.free(self.files);
+        allocator.free(self.newton_rings);
+    }
+
+    /// Frame `index`'s positive among the files (`<roll>_sNN_FF.tif`, or
+    /// the plain inversion `_FF_inv.tif` without one), or null.
+    pub fn positiveFile(self: ExportRecord, index: usize) ?[]const u8 {
+        var tag_buffer: [16]u8 = undefined;
+        const tag = std.fmt.bufPrint(&tag_buffer, "_{d:0>2}", .{index + 1}) catch return null;
+        var fallback: ?[]const u8 = null;
+        for (self.files) |file| {
+            if (!std.mem.endsWith(u8, file, ".tif")) continue;
+            const stem = file[0 .. file.len - ".tif".len];
+            if (std.mem.endsWith(u8, stem, tag)) return file;
+            if (fallback == null and std.mem.endsWith(u8, stem, "_inv") and std.mem.endsWith(u8, stem[0 .. stem.len - "_inv".len], tag)) fallback = file;
+        }
+        return fallback;
+    }
+};
+
+test "an export record finds each frame's positive among variants and print copies" {
+    var files = [_][]u8{
+        @constCast("r_s01_01_ir.tif"),     @constCast("r_s01_01.tif"),     @constCast("r_s01_01_4x6_360dpi.jpg"),
+        @constCast("r_s01_02_ir.tif"),     @constCast("r_s01_02_inv.tif"), @constCast("r_s01_02_4x6_360dpi.jpg"),
+    };
+    const record = ExportRecord{ .frames = 2, .files = &files, .newton_rings = &.{} };
+    try std.testing.expectEqualStrings("r_s01_01.tif", record.positiveFile(0).?);
+    try std.testing.expectEqualStrings("r_s01_02_inv.tif", record.positiveFile(1).?);
+    try std.testing.expect(record.positiveFile(2) == null);
+}
+
+/// The strip's export record, or null when it was never exported.
+pub fn readExportRecord(allocator: std.mem.Allocator, io: std.Io, strip_path: []const u8) !?ExportRecord {
+    const marker = try std.fmt.allocPrint(allocator, "{s}{s}", .{ strip_path, processed_suffix });
+    defer allocator.free(marker);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, marker, allocator, .limited(64 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer allocator.free(text);
+    const parsed = try std.json.parseFromSlice(MarkerJson, allocator, text, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const files = try allocator.alloc([]u8, parsed.value.files.len);
+    var filled: usize = 0;
+    errdefer {
+        for (files[0..filled]) |file| allocator.free(file);
+        allocator.free(files);
+    }
+    for (parsed.value.files, files) |file, *out| {
+        out.* = try allocator.dupe(u8, file);
+        filled += 1;
+    }
+    return .{ .frames = parsed.value.frames, .files = files, .newton_rings = try allocator.dupe(usize, parsed.value.newton_rings) };
+}
+
 const MarkerJson = struct {
     frames: usize,
     dmin_source: []const u8,
@@ -1297,12 +1377,22 @@ fn fileExists(io: std.Io, file_path: []const u8) bool {
 }
 
 /// The hash of a strip's frame looks file, or null without one.
+/// Of the strip's frames' looks (`<strip>.adjust.json`) and, when there is
+/// one, the roll's look (`look.json`); null when neither has a look. Without
+/// a roll look it is the frames' file's hash alone, as exports recorded it
+/// before roll looks.
 fn adjustHash(allocator: std.mem.Allocator, io: std.Io, strip_path: []const u8) ?u64 {
     const path = std.fmt.allocPrint(allocator, "{s}{s}", .{ strip_path, frame_adjust.suffix }) catch return null;
     defer allocator.free(path);
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch return null;
-    defer allocator.free(text);
-    return std.hash.Wyhash.hash(0, text);
+    const frames_text = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch null;
+    defer if (frames_text) |text| allocator.free(text);
+    const look_path = frame_adjust.folderLookPath(allocator, strip_path) catch return null;
+    defer allocator.free(look_path);
+    const look_text = std.Io.Dir.cwd().readFileAlloc(io, look_path, allocator, .limited(1024 * 1024)) catch null;
+    defer if (look_text) |text| allocator.free(text);
+    const own = frames_text orelse "";
+    const look = look_text orelse return if (frames_text) |text| std.hash.Wyhash.hash(0, text) else null;
+    return std.hash.Wyhash.hash(std.hash.Wyhash.hash(1, look), own);
 }
 
 /// Writes `<path>.partial` and renames it over `path`, so readers never see
@@ -1856,6 +1946,34 @@ test "a strip needs exporting until exported, and again when its saved frames ch
     try std.testing.expect(roll.needsExport(io, strip));
 }
 
+test "a roll look, added or changed after an export, makes its strips due" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer allocator.free(root);
+    var roll = try Roll.create(allocator, io, root, root, "looks", .{ .dpi = 800 });
+    defer roll.deinit();
+    const strip = try roll.nextStripPath(io);
+    defer allocator.free(strip);
+    try writeFeaturelessStrip(allocator, strip, 240, 480);
+    const options = ProcessOptions{ .processing_config_path = "no-such-config.toml" };
+    try roll.saveFraming(io, strip, .{ .frames = &.{.{ .cx = 120.0, .cy = 200.0, .w = 100.0, .h = 150.0 }} });
+    (try roll.processStrip(io, strip, options)).deinit(allocator);
+    try std.testing.expect(!roll.needsExport(io, strip));
+
+    var look = frame_adjust.Adjustments{};
+    look.set(.render_contrast, 1.5);
+    try frame_adjust.saveFolderLook(allocator, io, strip, look);
+    try std.testing.expect(roll.needsExport(io, strip));
+    (try roll.processStrip(io, strip, options)).deinit(allocator);
+    try std.testing.expect(!roll.needsExport(io, strip));
+    look.set(.render_contrast, 1.7);
+    try frame_adjust.saveFolderLook(allocator, io, strip, look);
+    try std.testing.expect(roll.needsExport(io, strip));
+}
+
 test "an export that ignores hand frames stays current until they change" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -1915,6 +2033,22 @@ test "framing files round-trip and bad ones are rejected" {
     try std.testing.expectError(Error.InvalidFraming, roll.loadFraming(io, strip));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = framing_path, .data = "not json" });
     try std.testing.expectError(Error.InvalidFraming, roll.loadFraming(io, strip));
+}
+
+test "a scan outside any roll keeps its hand-placed frames too" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const scan = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/scan_0007_rgb_1600dpi.tiff", .{tmp.sub_path[0..]});
+    defer allocator.free(scan);
+    try std.testing.expectEqual(@as(?OwnedFraming, null), try loadFramingFile(allocator, io, scan));
+    const rects = [_]export_pipeline.FrameRect{ .{ .cx = 100, .cy = 50, .w = 80, .h = 60, .angle = 0.3, .rotation = 0 }, .{ .cx = 200, .cy = 50, .w = 80, .h = 60, .angle = -0.2, .rotation = 180 } };
+    try saveFramingFile(allocator, io, scan, .{ .frames = &rects });
+    const loaded = (try loadFramingFile(allocator, io, scan)).?;
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqualSlices(export_pipeline.FrameRect, &rects, loaded.frames);
+    try std.testing.expect(loaded.rebate == null);
 }
 
 test "the background processor reports every queued strip before it stops" {

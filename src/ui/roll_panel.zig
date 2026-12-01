@@ -19,10 +19,28 @@ const allocator = std.heap.page_allocator;
 const formats = [_][]const u8{ "35mm", "645", "6x6", "6x7", "6x9" };
 /// Newton's rings warnings kept on screen; older ones give way.
 const max_ring_warnings = 6;
+const max_strip_rows = 48;
+
+const StripRow = struct {
+    path: [std.fs.max_path_bytes]u8 = undefined,
+    path_len: usize = 0,
+    text: [192]u8 = undefined,
+    text_len: usize = 0,
+
+    pub fn pathSlice(self: *const StripRow) []const u8 {
+        return self.path[0..self.path_len];
+    }
+};
 pub const preview_output = "/tmp/cerealgrain-native-preview.tiff";
 pub const cancel_file = ".zig-cache/cerealgrain-native-scan.cancel";
 
 pub const RollPanel = struct {
+    /// Hand-placed frames of scans outside a roll are saved beside them;
+    /// UI smokes turn this off so fixtures stay untouched.
+    save_plain_framing: bool = true,
+    /// Auto-select as it was before Scan Strip turned it on for its
+    /// preview; set back once that preview is done.
+    autoselect_before: ?bool = null,
     io: std.Io,
     scans_root: []const u8,
     frames_root: []const u8,
@@ -47,6 +65,9 @@ pub const RollPanel = struct {
     synced_image_buffer: [std.fs.max_path_bytes]u8 = undefined,
     synced_image_len: usize = 0,
     names: [][]u8 = &.{},
+    /// The names as labels for the Open pulldown.
+    name_labels: [][*:0]const u8 = &.{},
+    open_index: c_int = 0,
     strip_count: usize = 0,
     new_name: [64]u8 = undefined,
     new_name_len: c_int = 0,
@@ -75,6 +96,14 @@ pub const RollPanel = struct {
     ring_warning_count: usize = 0,
     completed: std.atomic.Value(usize) = .init(0),
     seen_completed: usize = 0,
+    /// Each strip's state, as the panel shows it, read again now and then.
+    strip_rows: [max_strip_rows]StripRow = undefined,
+    strip_row_count: usize = 0,
+    strip_rows_ms: u64 = 0,
+    /// A strip's framing asked for, for the main loop.
+    framing_request: ?usize = null,
+    /// The Library asked for.
+    library_request: bool = false,
 
     pub fn init(io: std.Io, model: *const cerealgrain.native_ui.State, config_path: []const u8, processing_config_path: []const u8) RollPanel {
         var panel = RollPanel{
@@ -115,60 +144,68 @@ pub const RollPanel = struct {
 
     /// Draws the roll section at the top of the Scan view.
     pub fn draw(self: *RollPanel, ctx: *c.struct_nk_context, model: *cerealgrain.native_ui.State, preview: ?PreviewBuffer) void {
-        layoutRow(ctx, 24.0, 1);
-        c.nk_label(ctx, "Roll", c.NK_TEXT_LEFT);
         if (self.active) |*roll| {
+            layoutRow(ctx, 24.0, 1);
+            var title_buffer: [160]u8 = undefined;
+            drawText(ctx, std.fmt.bufPrint(&title_buffer, "Roll: {s}", .{roll.name}) catch roll.name);
             var summary_buffer: [256]u8 = undefined;
-            const summary = std.fmt.bufPrint(&summary_buffer, "{s}: {s}, {s}, {d} dpi {s}, {d} strip{s}", .{
-                roll.name,
-                roll.stock,
-                roll.format,
+            var stock_name_buffer: [64]u8 = undefined;
+            layoutRow(ctx, 22.0, 1);
+            drawText(ctx, std.fmt.bufPrint(&summary_buffer, "{s}, {s}", .{ stockLabel(&stock_name_buffer, roll.stock), roll.format }) catch roll.name);
+            layoutRow(ctx, 22.0, 1);
+            drawText(ctx, std.fmt.bufPrint(&summary_buffer, "{d} dpi, {s}, {d} strip{s}", .{
                 roll.dpi,
-                cerealgrain.roll.kindName(roll.kind),
+                kindLabel(roll.kind),
                 self.strip_count,
                 if (self.strip_count == 1) "" else "s",
-            }) catch roll.name;
-            layoutRow(ctx, 22.0, 1);
-            drawText(ctx, summary);
-            var path_buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
-            var where_buffer: [std.fs.max_path_bytes + 192]u8 = undefined;
-            const shown = cerealgrain.native_ui_folders.displayPath(&path_buffer, roll.frames_dir);
-            chrome.drawWrappedText(ctx, std.fmt.bufPrint(&where_buffer, "Each strip's frames export to {s} as full-resolution 16-bit TIFFs, with print-sized JPEG copies when a print size is set in the Strip view.", .{shown}) catch shown);
+            }) catch "");
 
             const busy = model.scannerWorkActive() or self.strip_pending or self.scanning_strip != null;
-            layoutRow(ctx, 30.0, 4);
+            // The session's one big step: the next strip.
+            layoutRow(ctx, 36.0, 2);
             if (busy) c.nk_widget_disable_begin(ctx);
-            tooltip(ctx, "Preview, find the film, and scan it as the roll's next strip. It is exported in the background.");
-            if (c.nk_button_label(ctx, "Scan Strip") != 0 and !busy) self.startStrip(model);
+            tooltip(ctx, "Previews, finds the film, and scans it as the roll's next strip; it exports in the background");
+            if (c.nk_button_label(ctx, if (busy) "Scanning..." else "Scan Strip") != 0 and !busy) self.startStrip(model);
             if (busy) c.nk_widget_disable_end(ctx);
-            if (c.nk_button_label(ctx, "Open Review") != 0) self.openReview();
-            tooltip(ctx, "Show the roll's exports folder in Finder (or your file manager)");
-            if (c.nk_button_label(ctx, "Open Folder") != 0) {
+            const stoppable = busy and model.scannerWorkActive() and !model.scanner.cancel_requested;
+            if (!stoppable) c.nk_widget_disable_begin(ctx);
+            tooltip(ctx, "Nothing is saved");
+            if (c.nk_button_label(ctx, "Cancel Scan") != 0 and stoppable) model.requestScannerCancel();
+            if (!stoppable) c.nk_widget_disable_end(ctx);
+            layoutRow(ctx, 30.0, 2);
+            tooltip(ctx, "Opens in the browser: each strip with its frames drawn");
+            if (c.nk_button_label(ctx, "Review Page") != 0) self.openReview();
+            tooltip(ctx, "The roll's exported frames, in Finder");
+            if (c.nk_button_label(ctx, "Show Exports") != 0) {
                 cerealgrain.native_ui_folders.open(allocator, self.io, roll.frames_dir) catch |err| self.setNotice("Could not open the exports folder: {s}", .{@errorName(err)});
             }
+            layoutRow(ctx, 30.0, 2);
             if (busy) c.nk_widget_disable_begin(ctx);
+            tooltip(ctx, "A strip exporting finishes in the background");
             if (c.nk_button_label(ctx, "Close Roll") != 0 and !busy) self.closeRoll(model);
             if (busy) c.nk_widget_disable_end(ctx);
+            c.nk_spacing(ctx, 1);
             _ = preview;
-            if (busy) {
-                layoutRow(ctx, 22.0, 1);
-                drawText(ctx, "Scan Strip and Close Roll wait for the scan in progress.");
-            }
 
+            // One line each, so nothing below moves as they change.
             const pending = if (self.processor) |processor| processor.pending() else 0;
             var status_buffer: [320]u8 = undefined;
+            layoutRow(ctx, 22.0, 1);
             if (pending != 0) {
                 var progress_buffer: [256]u8 = undefined;
                 const progress = self.processor.?.status(&progress_buffer) orelse "starting";
                 const queued = pending -| 1;
                 var queued_buffer: [48]u8 = undefined;
                 const queued_text = if (queued == 0) "" else std.fmt.bufPrint(&queued_buffer, "; {d} more queued", .{queued}) catch "";
-                chrome.drawWrappedText(ctx, std.fmt.bufPrint(&status_buffer, "Exporting {s}{s}", .{ progress, queued_text }) catch "Exporting...");
+                drawText(ctx, std.fmt.bufPrint(&status_buffer, "Exporting {s}{s}", .{ progress, queued_text }) catch "Exporting...");
             } else {
-                chrome.drawWrappedText(ctx, self.lastResult(&status_buffer));
+                drawText(ctx, self.lastResult(&status_buffer));
             }
+            layoutRow(ctx, 22.0, 1);
+            drawText(ctx, self.notice);
+            self.drawStripRows(ctx);
+            // Last, so their coming and going moves nothing.
             self.drawRingWarnings(ctx);
-            if (self.notice.len != 0) chrome.drawWrappedText(ctx, self.notice);
             return;
         }
 
@@ -189,47 +226,67 @@ pub const RollPanel = struct {
         // A closed roll's last strip can still find rings.
         self.drawRingWarnings(ctx);
         if (finishing) c.nk_widget_disable_begin(ctx);
-        if (self.names.len != 0) {
-            layoutRow(ctx, 22.0, 1);
-            c.nk_label(ctx, "Open a roll:", c.NK_TEXT_LEFT);
-            for (self.names) |name| {
-                layoutRow(ctx, 24.0, 1);
-                if (chrome.optionClicked(ctx, name, false) and !finishing) {
-                    self.activate(model, name) catch |err| self.setNotice("Could not open roll {s}: {s}", .{ name, @errorName(err) });
-                    return;
-                }
+        if (self.names.len != 0 and self.name_labels.len == self.names.len) {
+            const metrics = chrome.runtime_ui_config.metrics();
+            layoutRow(ctx, 24.0, 1);
+            c.nk_label(ctx, "Open Roll", c.NK_TEXT_LEFT);
+            const ratios = [_]f32{ 0.72, 0.28 };
+            chrome.layoutRowRatios(ctx, 28.0, &ratios);
+            // No tooltip on the pulldown: it would take its popup.
+            self.open_index = c.nk_combo(ctx, self.name_labels.ptr, @intCast(self.name_labels.len), self.open_index, @intFromFloat(metrics.row(24.0)), c.nk_vec2(metrics.row(320.0), metrics.row(360.0)));
+            tooltip(ctx, "Its strips, settings, and LUT; the next strips scan into it");
+            if (c.nk_button_label(ctx, "Open") != 0 and !finishing) {
+                const name = self.names[@intCast(self.open_index)];
+                self.activate(model, name) catch |err| self.setNotice("Could not open roll {s}: {s}", .{ name, @errorName(err) });
+                return;
             }
         }
-        layoutRow(ctx, 22.0, 1);
-        c.nk_label(ctx, "New roll name:", c.NK_TEXT_LEFT);
-        layoutRow(ctx, 28.0, 1);
+        const metrics = chrome.runtime_ui_config.metrics();
+        const item_height: c_int = @intFromFloat(metrics.row(24.0));
+        const pulldown_size = c.nk_vec2(metrics.row(320.0), metrics.row(360.0));
+        const field_ratios = [_]f32{ 0.3, 0.7 };
+        layoutRow(ctx, 24.0, 1);
+        c.nk_label(ctx, "New Roll", c.NK_TEXT_LEFT);
+        chrome.layoutRowRatios(ctx, 28.0, &field_ratios);
+        c.nk_label(ctx, "Name", c.NK_TEXT_LEFT);
         self.name_field_rect = c.nk_widget_bounds(ctx);
         _ = c.nk_edit_string(ctx, c.NK_EDIT_FIELD, &self.new_name, &self.new_name_len, @intCast(self.new_name.len), c.nk_filter_default);
         var stock_buffer: [16]cerealgrain.native_ui.ProcessStockChoice = undefined;
         if (model.processingStocksInfo(&stock_buffer)) |info| {
-            for (info.stocks, 0..) |stock, index| {
-                if (index % 3 == 0) layoutRow(ctx, 24.0, @intCast(@min(3, info.stocks.len - index)));
-                const selected = std.mem.eql(u8, self.new_stock[0..self.new_stock_len], stock.name);
-                tooltip(ctx, if (stock.description.len != 0) stock.description else stock.name);
-                if (chrome.optionClicked(ctx, stock.name, selected) and stock.name.len <= self.new_stock.len) {
-                    @memcpy(self.new_stock[0..stock.name.len], stock.name);
-                    self.new_stock_len = stock.name.len;
+            var label_buffers: [16][64:0]u8 = undefined;
+            var labels: [16][*:0]const u8 = undefined;
+            var selected: c_int = 0;
+            const count = @min(info.stocks.len, labels.len);
+            for (info.stocks[0..count], 0..) |stock, index| {
+                const text = stockLabel(label_buffers[index][0..63], stock.name);
+                label_buffers[index][text.len] = 0;
+                labels[index] = label_buffers[index][0..text.len :0].ptr;
+                if (std.mem.eql(u8, self.new_stock[0..self.new_stock_len], stock.name)) selected = @intCast(index);
+            }
+            if (count != 0) {
+                chrome.layoutRowRatios(ctx, 28.0, &field_ratios);
+                c.nk_label(ctx, "Film", c.NK_TEXT_LEFT);
+                const chosen = c.nk_combo(ctx, &labels, @intCast(count), selected, item_height, pulldown_size);
+                const name = info.stocks[@intCast(chosen)].name;
+                if (chosen != selected and name.len <= self.new_stock.len) {
+                    @memcpy(self.new_stock[0..name.len], name);
+                    self.new_stock_len = name.len;
                 }
             }
         } else |_| {}
-        layoutRow(ctx, 26.0, formats.len);
-        for (formats, 0..) |format, index| {
-            if (chrome.optionClicked(ctx, format, self.new_format == index)) self.new_format = index;
-        }
-        layoutRow(ctx, 22.0, 1);
-        c.nk_label(ctx, "Strips use the Mode and DPI below; change them any time.", c.NK_TEXT_LEFT);
+        chrome.layoutRowRatios(ctx, 28.0, &field_ratios);
+        c.nk_label(ctx, "Format", c.NK_TEXT_LEFT);
+        self.new_format = @intCast(c.nk_combo(ctx, &format_labels, format_labels.len, @intCast(self.new_format), item_height, pulldown_size));
+        // The scan settings the roll takes, set in Scan Settings below.
+        chrome.layoutRowRatios(ctx, 22.0, &field_ratios);
+        c.nk_label(ctx, "Scans at", c.NK_TEXT_LEFT);
+        var settings_buffer: [64]u8 = undefined;
+        drawText(ctx, std.fmt.bufPrint(&settings_buffer, "{d} dpi, {s}", .{ model.scan_controls.dpi, kindLabel(if (model.scan_controls.mode == .rgb) .rgb else .rgb_ir) }) catch "");
         layoutRow(ctx, 30.0, 1);
         if (c.nk_button_label(ctx, "Start Roll") != 0 and !finishing) self.startRoll(model);
         if (finishing) c.nk_widget_disable_end(ctx);
-        if (self.notice.len != 0) {
-            layoutRow(ctx, 22.0, 1);
-            drawText(ctx, self.notice);
-        }
+        layoutRow(ctx, 22.0, 1);
+        drawText(ctx, self.notice);
     }
 
     fn startRoll(self: *RollPanel, model: *cerealgrain.native_ui.State) void {
@@ -266,7 +323,7 @@ pub const RollPanel = struct {
         var roll = try Roll.open(allocator, self.io, self.scans_root, self.frames_root, name);
         errdefer roll.deinit();
         std.Io.Dir.cwd().createDirPath(self.io, roll.frames_dir) catch {};
-        const processor = try cerealgrain.roll.Processor.start(self.io, self.scans_root, self.frames_root, roll.name, .{}, onProcessed, onRings, self);
+        const processor = try cerealgrain.roll.Processor.start(self.io, self.scans_root, self.frames_root, roll.name, .{ .processing_config_path = self.processing_config_path }, onProcessed, onRings, self);
         self.active = roll;
         self.processor = processor;
         self.generation += 1;
@@ -277,11 +334,9 @@ pub const RollPanel = struct {
         model.setProcessingDirectories(allocator, self.io, active.dir, active.frames_dir);
         applyRollControls(model, active);
         self.saveCurrent(active.name);
-        // The Strip view works on this roll's strips with its film stock.
-        if (cerealgrain.processing.config.FixedString.from(active.stock)) |stock| {
-            const updates = [_]cerealgrain.processing.config.Override{.{ .name = "stock", .value = .{ .string = stock } }};
-            model.saveProcessingSettings(allocator, self.io, self.processing_config_path, &updates) catch {};
-        } else |_| {}
+        // The Strip view works on this roll's strips with its film stock,
+        // which leaves processing.toml's stock as it was.
+        model.stock_override = cerealgrain.processing.config.FixedString.from(active.stock) catch null;
 
         // Export strips never exported, or whose saved frames changed since
         // (including strips a Close Roll or quit dropped from the queue).
@@ -291,6 +346,7 @@ pub const RollPanel = struct {
         for (strips.paths) |strip| {
             if (active.needsExport(self.io, strip)) processor.enqueue(strip) catch {};
         }
+        self.refreshStripRows(0, true);
     }
 
     /// Stops background exports (finishing the strip in progress) and goes
@@ -304,6 +360,8 @@ pub const RollPanel = struct {
     /// With `wait` false, a strip still exporting finishes in the
     /// background (`finishing`) instead of blocking the UI thread.
     fn close(self: *RollPanel, model: *cerealgrain.native_ui.State, save: bool, wait: bool) void {
+        self.strip_row_count = 0;
+        self.framing_request = null;
         if (self.processor) |processor| {
             self.dropped_strips = processor.dropPending();
             if (wait or processor.pending() == 0) {
@@ -318,6 +376,7 @@ pub const RollPanel = struct {
             self.processor = null;
         }
         if (self.active) |*roll| {
+            model.stock_override = null;
             model.setProcessingDirectories(allocator, self.io, self.default_input_dir, self.default_output_dir);
             roll.deinit();
             self.active = null;
@@ -327,6 +386,7 @@ pub const RollPanel = struct {
         self.scanning_strip = null;
         self.freeStripLutPath();
         self.strip_pending = false;
+        self.restoreAutoselect(model);
         self.clearRingWarnings();
     }
 
@@ -369,15 +429,23 @@ pub const RollPanel = struct {
     fn startStrip(self: *RollPanel, model: *cerealgrain.native_ui.State) void {
         const roll = &(self.active orelse return);
         applyRollControls(model, roll);
+        // Scan Strip finds the film itself, whatever Auto-select is set to.
+        self.autoselect_before = model.scan_controls.autoselect;
         model.scan_controls.autoselect = true;
         self.notice = "";
-        if (model.queuePreviewScan(preview_output)) self.strip_pending = true;
+        if (model.queuePreviewScan(preview_output)) self.strip_pending = true else self.restoreAutoselect(model);
+    }
+
+    fn restoreAutoselect(self: *RollPanel, model: *cerealgrain.native_ui.State) void {
+        if (self.autoselect_before) |before| model.scan_controls.autoselect = before;
+        self.autoselect_before = null;
     }
 
     /// Call after each preview finishes; continues a Scan Strip click.
     pub fn afterPreview(self: *RollPanel, model: *cerealgrain.native_ui.State, preview: ?PreviewBuffer) void {
         if (!self.strip_pending) return;
         self.strip_pending = false;
+        self.restoreAutoselect(model);
         if (!model.preview_ready) {
             self.notice = "The preview failed; the strip was not scanned.";
             return;
@@ -454,7 +522,11 @@ pub const RollPanel = struct {
 
     /// Call after polling the scan worker, with whether a scan just finished.
     pub fn afterScanPoll(self: *RollPanel, model: *cerealgrain.native_ui.State, finished: bool) void {
-        const strip = self.scanning_strip orelse return;
+        const strip = self.scanning_strip orelse {
+            // A single scan: the Strip view lists it at once.
+            if (finished) _ = model.refreshProcessingImageList(allocator, self.io) catch {};
+            return;
+        };
         if (finished) {
             if (self.processor) |processor| processor.enqueue(strip) catch |err| {
                 self.setNotice("Could not queue the strip for export: {s}", .{@errorName(err)});
@@ -469,15 +541,89 @@ pub const RollPanel = struct {
         self.freeStripLutPath();
     }
 
-    /// Refreshes the gallery after background exports finish, and ends a
+    /// Shows the last result when background exports finish, and ends a
     /// Scan Strip click whose preview was cancelled or never ran.
+    /// Each strip with what became of it, newest first: frames, export,
+    /// rings; Framing opens it in the Strip view to fix its frames while
+    /// the strip is still at hand.
+    fn drawStripRows(self: *RollPanel, ctx: *c.struct_nk_context) void {
+        layoutRow(ctx, 24.0, 1);
+        c.nk_label(ctx, "Strips", c.NK_TEXT_LEFT);
+        const ratios = [_]f32{ 0.72, 0.28 };
+        for (self.strip_rows[0..self.strip_row_count], 0..) |*row, index| {
+            chrome.layoutRowRatios(ctx, 26.0, &ratios);
+            drawText(ctx, row.text[0..row.text_len]);
+            tooltip(ctx, "Its export runs again when they change");
+            if (c.nk_button_label(ctx, "Edit Frames") != 0) self.framing_request = index;
+        }
+    }
+
+    /// Reads the strips' states again: at most every 1.5 seconds.
+    pub fn refreshStripRows(self: *RollPanel, now_ms: u64, force: bool) void {
+        if (!force and now_ms -% self.strip_rows_ms < 1500) return;
+        self.strip_rows_ms = now_ms;
+        const roll = &(self.active orelse {
+            self.strip_row_count = 0;
+            return;
+        });
+        var strips = roll.listStrips(self.io) catch return;
+        defer strips.deinit(allocator);
+        const exporting: ?[]const u8 = if (self.processor) |processor| blk: {
+            var status_buffer: [192]u8 = undefined;
+            const status = processor.status(&status_buffer) orelse break :blk null;
+            break :blk status[0 .. std.mem.indexOfScalar(u8, status, ':') orelse status.len];
+        } else null;
+        // Oldest first, so a new strip adds a row at the end and moves none
+        // above it; the newest strips when there are more than fit.
+        var count: usize = 0;
+        var index = strips.paths.len -| max_strip_rows;
+        while (index < strips.paths.len) : (index += 1) {
+            const path = strips.paths[index];
+            const row = &self.strip_rows[count];
+            row.path_len = @min(path.len, row.path.len);
+            @memcpy(row.path[0..row.path_len], path[0..row.path_len]);
+            var writer = std.Io.Writer.fixed(&row.text);
+            const number = self.stripNumberOf(path) orelse index + 1;
+            writer.print("Strip {d}: ", .{number}) catch {};
+            const stem = std.fs.path.stem(std.fs.path.basename(path));
+            if (exporting != null and std.mem.eql(u8, exporting.?, stem)) {
+                writer.writeAll("exporting") catch {};
+            } else if (cerealgrain.roll.readExportRecord(allocator, self.io, path) catch null) |record| {
+                defer record.deinit(allocator);
+                writer.print("{d} frame{s}, ", .{ record.frames, if (record.frames == 1) "" else "s" }) catch {};
+                writer.writeAll(if (roll.needsExport(self.io, path)) "export due" else "exported") catch {};
+                if (record.newton_rings.len != 0) {
+                    writer.writeAll("; rings in") catch {};
+                    for (record.newton_rings, 0..) |frame, i| writer.print("{s} {d}", .{ if (i == 0) "" else ",", frame }) catch {};
+                }
+            } else {
+                writer.writeAll("waiting to export") catch {};
+            }
+            row.text_len = writer.end;
+            count += 1;
+        }
+        self.strip_row_count = count;
+    }
+
+    /// The strip whose framing was asked for, once; the path stays valid
+    /// until the rows are read again.
+    pub fn takeFramingRequest(self: *RollPanel) ?[]const u8 {
+        const index = self.framing_request orelse return null;
+        self.framing_request = null;
+        if (index >= self.strip_row_count) return null;
+        return self.strip_rows[index].pathSlice();
+    }
+
     pub fn poll(self: *RollPanel, model: *cerealgrain.native_ui.State) void {
+        self.refreshStripRows(c.SDL_GetTicks(), false);
         if (self.strip_pending) {
             if (model.scanner.cancel_requested) {
                 self.strip_pending = false;
+                self.restoreAutoselect(model);
                 self.notice = "Cancelled; the strip will not be scanned after the preview.";
             } else if (!model.scannerWorkActive()) {
                 self.strip_pending = false;
+                self.restoreAutoselect(model);
                 if (self.notice.len == 0) self.notice = "The preview did not run; the strip was not scanned.";
             }
         }
@@ -497,7 +643,6 @@ pub const RollPanel = struct {
         const completed = self.completed.load(.acquire);
         if (completed == self.seen_completed) return;
         self.seen_completed = completed;
-        _ = model.refreshGalleryFiles(allocator, self.io) catch {};
         const text = self.lastResult(&self.status_buffer);
         model.setStatus(text);
     }
@@ -567,8 +712,7 @@ pub const RollPanel = struct {
             break :blk self.ring_warning_count;
         };
         if (count == 0) return;
-        layoutRow(ctx, 22.0, 1);
-        drawText(ctx, "Newton's rings found; consider rescanning:");
+        chrome.drawWrappedText(ctx, "Newton's rings found; consider rescanning:");
         for (lines[0..count], lens[0..count]) |*line, len| {
             layoutRow(ctx, 22.0, 1);
             drawText(ctx, line[0..len]);
@@ -644,9 +788,8 @@ pub const RollPanel = struct {
         model.setStatus(self.notice);
     }
 
-    /// Writes the Strip view's frames as the strip's framing file.
+    /// Writes the Strip view's frames as the scan's framing file.
     fn saveFraming(self: *RollPanel, model: *cerealgrain.native_ui.State, strip_path: []const u8) !usize {
-        const roll = &(self.active orelse return error.NoOpenRoll);
         var framing = cerealgrain.native_ui.ProcessFraming{};
         const rects = try model.processExportRects(&framing.frames);
         if (rects.len == 0) return error.NoFrameSelections;
@@ -654,7 +797,7 @@ pub const RollPanel = struct {
         if (model.processing.rebate_rect) |r| {
             framing.rebate = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h, .angle = r.angle };
         }
-        try roll.saveFraming(self.io, strip_path, .{ .frames = rects, .rebate = framing.rebate });
+        try cerealgrain.roll.saveFramingFile(allocator, self.io, strip_path, .{ .frames = rects, .rebate = framing.rebate });
         model.markProcessFramingSaved(framing);
         return rects.len;
     }
@@ -671,13 +814,12 @@ pub const RollPanel = struct {
     }
 
     fn loadSavedFraming(self: *RollPanel, path: []const u8) ?cerealgrain.native_ui.ProcessFraming {
-        const roll = &(self.active orelse return null);
-        if (self.stripNumberOf(path) == null) return null;
-        const owned = (roll.loadFraming(self.io, path) catch |err| {
+        if (path.len == 0) return null;
+        const owned = (cerealgrain.roll.loadFramingFile(allocator, self.io, path) catch |err| {
             self.setNotice("Could not read the saved frames for {s}: {s}", .{ std.fs.path.basename(path), @errorName(err) });
             return null;
         }) orelse return null;
-        defer owned.deinit(roll.allocator);
+        defer owned.deinit(allocator);
         var framing = cerealgrain.native_ui.ProcessFraming{ .rebate = owned.rebate };
         framing.count = @min(owned.frames.len, framing.frames.len);
         @memcpy(framing.frames[0..framing.count], owned.frames[0..framing.count]);
@@ -685,11 +827,11 @@ pub const RollPanel = struct {
     }
 
     /// Call each frame after `settleProcessEdits`: saves hand edits (and
-    /// undos) of an open-roll strip's frames, and says so.
+    /// undos) of a scan's frames, a roll strip's or any other, and says so.
     pub fn saveFramingIfEdited(self: *RollPanel, model: *cerealgrain.native_ui.State) void {
         if (!model.process_framing_dirty) return;
         const path = model.currentProcessingImagePathForWorker() orelse return;
-        if (self.stripNumberOf(path) == null or model.processing.loading) {
+        if (model.processing.loading or (!self.save_plain_framing and self.stripNumberOf(path) == null)) {
             model.process_framing_dirty = false;
             return;
         }
@@ -703,13 +845,20 @@ pub const RollPanel = struct {
             model.setStatus(self.notice);
             return;
         };
-        self.setNotice("Saved {d} frame{s} for {s}; Export Strip Frames re-exports with them", .{ count, if (count == 1) "" else "s", name });
+        if (self.stripNumberOf(path) != null) {
+            self.setNotice("Saved {d} frame{s} for {s}; Export Strip Frames re-exports with them", .{ count, if (count == 1) "" else "s", name });
+        } else {
+            self.setNotice("Saved {d} frame{s} for {s}", .{ count, if (count == 1) "" else "s", name });
+        }
         model.setStatus(self.notice);
     }
 
     fn openReview(self: *RollPanel) void {
         const roll = &(self.active orelse return);
-        roll.writeReviewIndex(self.io) catch {};
+        roll.writeReviewIndex(self.io) catch |err| {
+            self.setNotice("Could not write the review page: {s}", .{@errorName(err)});
+            return;
+        };
         const index = roll.path(allocator, cerealgrain.roll.review_dir_name ++ "/index.html") catch return;
         defer allocator.free(index);
         const opener = if (builtin.os.tag == .macos) "open" else "xdg-open";
@@ -725,18 +874,36 @@ pub const RollPanel = struct {
         var updates = cerealgrain.scanner.config.LoadedConfig{};
         updates.values.roll.set(name) catch return;
         updates.active.roll = true;
-        cerealgrain.scanner.config.saveFile(allocator, self.io, self.config_path, updates) catch {};
+        cerealgrain.scanner.config.saveFile(allocator, self.io, self.config_path, updates) catch |err| {
+            self.setNotice("Could not save the open roll to the scanner settings: {s}", .{@errorName(err)});
+        };
     }
 
     fn refreshNames(self: *RollPanel) void {
         self.freeNames();
         self.names = cerealgrain.roll.listRolls(allocator, self.io, self.scans_root) catch &.{};
+        const labels = allocator.alloc([*:0]const u8, self.names.len) catch return;
+        var filled: usize = 0;
+        for (self.names, labels) |name, *label| {
+            label.* = (allocator.dupeZ(u8, name) catch break).ptr;
+            filled += 1;
+        }
+        if (filled != labels.len) {
+            for (labels[0..filled]) |label| allocator.free(std.mem.span(label));
+            allocator.free(labels);
+            return;
+        }
+        self.name_labels = labels;
+        if (self.open_index >= self.names.len) self.open_index = 0;
     }
 
     fn freeNames(self: *RollPanel) void {
         for (self.names) |name| allocator.free(name);
         if (self.names.len != 0) allocator.free(self.names);
         self.names = &.{};
+        for (self.name_labels) |label| allocator.free(std.mem.span(label));
+        if (self.name_labels.len != 0) allocator.free(self.name_labels);
+        self.name_labels = &.{};
     }
 
     fn setNotice(self: *RollPanel, comptime fmt: []const u8, args: anytype) void {
@@ -748,4 +915,32 @@ pub const RollPanel = struct {
 fn applyRollControls(model: *cerealgrain.native_ui.State, roll: *const Roll) void {
     model.scan_controls.setMode(if (roll.kind == .rgb) .rgb else .rgb_ir);
     model.scan_controls.setDpi(roll.dpi);
+}
+
+/// A film stock's name as people write it: kodak_gold is Kodak Gold.
+pub fn stockLabel(buffer: []u8, name: []const u8) []const u8 {
+    const len = @min(name.len, buffer.len);
+    var capital = true;
+    for (name[0..len], buffer[0..len]) |ch, *out| {
+        out.* = if (ch == '_') ' ' else if (capital) std.ascii.toUpper(ch) else ch;
+        capital = ch == '_' or ch == ' ';
+    }
+    return buffer[0..len];
+}
+
+fn kindLabel(kind: cerealgrain.scanner.contracts.ScanKind) []const u8 {
+    return switch (kind) {
+        .rgb => "Color",
+        .rgb_ir => "Color + IR",
+        .gray => "Gray",
+        .ir => "IR only",
+    };
+}
+
+const format_labels = [formats.len][*:0]const u8{ "35mm", "645", "6x6", "6x7", "6x9" };
+
+test "film stocks read as their names" {
+    var buffer: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("Kodak Gold", stockLabel(&buffer, "kodak_gold"));
+    try std.testing.expectEqualStrings("Portra", stockLabel(&buffer, "portra"));
 }

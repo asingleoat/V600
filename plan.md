@@ -13,7 +13,7 @@ findings to the backlog; do not add phases or progress logs here.
 As of 2026-09-28, on `master`, the only branch:
 
 - Zig CLI and native SDL3/Nuklear UI cover scanning, frame detection,
-  inversion, IR dust removal, export, and the gallery. Linux scanning was
+  inversion, IR dust removal, export, and the Library. Linux scanning was
   exercised on a V600 in May 2026.
 - macOS: scanning works on a V600 from Apple Silicon through Epson's
   Interpreter bundle over libusb, with per-channel gamma LUTs fitted to the
@@ -27,7 +27,7 @@ As of 2026-09-28, on `master`, the only branch:
   roll strip by strip (preview, film area, one LUT per roll, full scan) and
   export each strip in the background with a review page. Exercised on the
   V600 from the CLI and the UI's Scan Strip at 800 dpi.
-- Printing: colour-managed printing from the Frame view and `cerealgrain
+- Printing: colour-managed printing from the Edit view and `cerealgrain
   print` on macOS (the app converts to the paper's ICC profile and sends
   raster with the driver's colour adjustment off); checked against an
   ET-8500's queue by writing the raster to a file, with a header matching
@@ -81,6 +81,27 @@ Confirmed by the owner, 2026-10-24:
   companion that let it scan are dropped; they are in git history (last at
   0091678).
 
+Confirmed by the owner, 2026-11-15, reviewing the UI redesign (a written
+design in Claude Docs):
+
+- Design for one screen, usually a MacBook's.
+- Collections are folders: a roll, or a folder of positives. No catalogue
+  or library database for now; Trash and Delete stay for scans.
+- Digital positives (TIFF, JPEG, JPEG XL, and camera raw, Sony's ARW
+  first, from an A7R III) are graded through the same look chain as inverted frames, without the
+  film-only steps (inversion, dust removal, Newton's rings). They are read
+  where they are, picked as a file, files, or a folder from other photo
+  software; `scans/` holds only scans. A positive starts from an As Shot
+  look.
+- Image formats live in `codecs/`, each file the only code touching its
+  library, so codecs can later be replaced by our own (in this project or
+  a library shared with other projects) or dropped, one file at a time.
+  External libraries for now: libtiff, libjpeg-turbo, libjxl, LibRaw.
+- A roll can have its own look, which its frames' own looks override.
+- Four workspaces: Scan, Library (a grid of every frame, the Gallery
+  merged into it, with framing a mode opened from a strip), Develop, and
+  Print. Prints are single frames; no contact sheets.
+
 Recorded in the May-July log; correct anything that is wrong:
 
 - 2026-05-18: use the ambient Nix shell; no Nix evaluations in ordinary
@@ -91,6 +112,35 @@ Recorded in the May-July log; correct anything that is wrong:
   runs were slower than the CPU path.
 
 ## Backlog
+
+### UI redesign
+
+All seven phases agreed with the owner are done: the bugs the review
+found; the shell (top bar with the views and background work, the panel
+docked right and hideable, the Edit view's filmstrip, view and frame
+keys); the Library (every frame of a roll or folder with its look and its
+strip's state, framing opened from a strip, a disk cache, the Gallery
+retired); Develop (the roll look under each frame's, Edit choosing which,
+value-source dots, undo and redo per frame, copy and paste of looks,
+before on a held `\`, a pinned look beside the edited one); digital positives (TIFF:
+open files or a folder, As Shot, exports and prints); Print as its own
+view (the frame on the sheet, soft-proofed); the Scan view's roll session
+first, with each strip's state and Edit Frames; a new-user pass on names, placement, tooltips, and Advanced folds. Left over:
+
+- Positives: RGBA TIFFs and CMYK JPEGs; crop and straighten; a Recents
+  list.
+- Raws: the +1.2 stop baseline exposure was measured on three A7R III
+  frames in APS-C crop mode; check it on full-frame shots and other
+  cameras (DNG's BaselineExposure tag could supply it per file). Highlights
+  clip to white (LibRaw's highlight mode 0); recovery or reconstruction is
+  untried. The Edit view decodes a raw whole (its preview size, 8192,
+  is over half an A7R III's 7952 px), about 1.3 s in ReleaseFast.
+- Library: a printed mark (needs a record of prints), export
+  state for scans outside a roll (only rolls record their exports), and
+  thumbnails at Display P3 (they are sRGB).
+- Develop: pasting a look onto several frames at once. (Comparing frames
+  with each other was dropped at the owner's call: looks are compared on
+  one frame.)
 
 ### Bugs
 
@@ -117,7 +167,7 @@ Recorded in the May-July log; correct anything that is wrong:
   centres score under the warning level, often beside strong picture
   content (the ring by the peony in KODAKGOLD_200_2 s05_04 scores 0.029).
   Weighting the score away from picture edges inflates ring-free frames'
-  scores, so it is not the fix. The Strip and Frame views' previews
+  scores, so it is not the fix. The Strip and Edit views' previews
   do not show the reduction.
 - IR dust fills in textured picture still read as smooth patches
   (KODAKGOLD_200_0 s04_03, the patch in the green wall): the fills
@@ -207,7 +257,7 @@ Recorded in the May-July log; correct anything that is wrong:
 - Printing has not yet put ink on paper: the first prints should compare
   the soft proof with the sheet, on the owner's ET-8500 and a paper with a
   driver profile.
-- The Frame view and the gallery show Display P3 on macOS through
+- The Edit view shows Display P3 on macOS through
   SDL's extended linear sRGB output; no one has looked at it on a screen
   yet (the headless smokes run the software renderer, which stays sRGB).
   The Strip view's preview is still sRGB.
@@ -241,8 +291,7 @@ Recorded in the May-July log; correct anything that is wrong:
 - Collapse `*Timed`/`*Breakdown` function pairs into optional timing
   outputs.
 - Layering: LUT generation out of `ui/scan_worker.zig` into the scanner
-  layer, gallery operations out of
-  `processing/export.zig`, one TOML lexer for both configs,
+  layer, one TOML lexer for both configs,
   `selection_geometry.zig` into the root module so it can be unit-tested.
 
 ### Repo, Nix, tests

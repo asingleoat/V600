@@ -137,6 +137,9 @@ EOF
                 pkgs.libdeflate
                 pkgs.libjpeg
                 pkgs.lcms2
+                # Image codecs for digital positives (src/codecs/).
+                pkgs.libraw
+                pkgs.libjxl
               ] ++ pkgs.lib.optionals enableUi [
                 pkgs.sdl3
                 nuklear
@@ -175,7 +178,7 @@ EOF
         let nuklear = nuklearPackage pkgs; in {
         zig-tests = pkgs.runCommand "cerealgrain-tests" {
           nativeBuildInputs = [ pkgs.zig pkgs.pkg-config pkgs.stdenv.cc pkgs.imagemagick pkgs.exiftool ];
-          buildInputs = [ pkgs.libtiff pkgs.zlib pkgs.libdeflate pkgs.libjpeg pkgs.lcms2 pkgs.sdl3 nuklear ];
+          buildInputs = [ pkgs.libtiff pkgs.zlib pkgs.libdeflate pkgs.libjpeg pkgs.lcms2 pkgs.libraw pkgs.libjxl pkgs.sdl3 nuklear ];
         } ''
           cp -R ${cleanSource pkgs} source
           chmod -R u+w source
@@ -234,6 +237,9 @@ EOF
             libdeflate
             libjpeg
             lcms2
+            # Image codecs for digital positives (src/codecs/).
+            libraw
+            libjxl
             sdl3
             nuklear
           ];

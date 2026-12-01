@@ -14,6 +14,7 @@ pub const Key = enum {
     render_percentile_lo,
     render_percentile_hi,
     exposure_compensation,
+    auto_exposure,
     render_highlight_target,
     auto_white_balance,
     neutral_white_balance,
@@ -88,6 +89,50 @@ fn configValue(key: Key, value: f64) config.Value {
 
 pub fn keyNamed(name: []const u8) ?Key {
     return std.meta.stringToEnum(Key, name);
+}
+
+/// A roll's or folder's look, between processing.toml's settings and each
+/// frame's own, in `look.json` in the folder.
+pub const folder_look_name = "look.json";
+
+/// The look of the folder `image_path` is in; empty when it has none.
+pub fn loadFolderLook(allocator: std.mem.Allocator, io: std.Io, image_path: []const u8) !Adjustments {
+    const path = try folderLookPath(allocator, image_path);
+    defer allocator.free(path);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return err,
+    };
+    defer allocator.free(text);
+    const looks = try parse(allocator, text);
+    defer allocator.free(looks);
+    return if (looks.len == 0) .{} else looks[0];
+}
+
+/// Writes the folder's look beside `image_path`, or removes it when empty.
+pub fn saveFolderLook(allocator: std.mem.Allocator, io: std.Io, image_path: []const u8, look: Adjustments) !void {
+    const path = try folderLookPath(allocator, image_path);
+    defer allocator.free(path);
+    if (look.isEmpty()) {
+        std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        return;
+    }
+    // The same form as a scan's frames, with one entry.
+    const text = try format(allocator, &.{look});
+    defer allocator.free(text);
+    const partial = try std.fmt.allocPrint(allocator, "{s}.partial", .{path});
+    defer allocator.free(partial);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = partial, .data = text, .flags = .{ .truncate = true } });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.rename(partial, cwd, path, io);
+}
+
+pub fn folderLookPath(allocator: std.mem.Allocator, image_path: []const u8) ![]u8 {
+    const dir = std.fs.path.dirname(image_path) orelse ".";
+    return std.fs.path.join(allocator, &.{ dir, folder_look_name });
 }
 
 /// The adjustments of an image's frames, by index; empty when it has none.
@@ -216,4 +261,23 @@ test "a frame's adjustments win over the config's and round-trip through their f
     try std.testing.expectEqual(@as(f64, 0.4), strong.mix());
     try std.testing.expectEqual(@as(f64, 1.0), loaded[0].mix());
     try std.testing.expectError(error.InvalidFrameAdjustments, parse(allocator, "[]"));
+}
+
+test "a folder's look round-trips through look.json beside its images" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/scan.tiff", .{tmp.sub_path[0..]});
+    defer allocator.free(image);
+    try std.testing.expect((try loadFolderLook(allocator, io, image)).isEmpty());
+    var look = Adjustments{};
+    look.set(.render_contrast, 1.6);
+    look.set(.look_mix, 0.4);
+    try saveFolderLook(allocator, io, image, look);
+    const loaded = try loadFolderLook(allocator, io, image);
+    try std.testing.expectEqual(@as(?f64, 1.6), loaded.get(.render_contrast));
+    try std.testing.expectEqual(@as(?f64, 0.4), loaded.get(.look_mix));
+    try saveFolderLook(allocator, io, image, .{});
+    try std.testing.expect((try loadFolderLook(allocator, io, image)).isEmpty());
 }

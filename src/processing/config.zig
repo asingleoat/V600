@@ -281,6 +281,7 @@ pub const defaults = [_]ParamDefault{
     .{ .name = "render_percentile_lo", .value = .{ .float = 3.7 }, .section = .render },
     .{ .name = "render_percentile_hi", .value = .{ .float = 96.7 }, .section = .render },
     .{ .name = "exposure_compensation", .value = .{ .float = 0.0 }, .section = .render },
+    .{ .name = "auto_exposure", .value = .{ .float = 1.0 }, .section = .render },
     .{ .name = "render_highlight_target", .value = .{ .float = 0.84 }, .section = .render },
     .{ .name = "color_temp", .value = .{ .float = 0.26 }, .section = .render },
     .{ .name = "color_tint", .value = .{ .float = -0.08 }, .section = .render },
@@ -317,6 +318,7 @@ pub const comments = [_]ParamComment{
     .{ .name = "render_percentile_lo", .text = "Low percentile for each channel's black point (white balance)" },
     .{ .name = "render_percentile_hi", .text = "High percentile for each channel's white point (white balance)" },
     .{ .name = "exposure_compensation", .text = "Exposure in stops on top of automatic exposure: positive=brighter" },
+    .{ .name = "auto_exposure", .text = "How much automatic exposure applies: 0=none (the image's own), 1=full" },
     .{ .name = "render_highlight_target", .text = "Automatic exposure puts the frame's 99th-percentile lightness here (Oklab L, e.g. 0.84) instead of the average at 18% grey; 0 = off" },
     .{ .name = "color_temp", .text = "Color temperature, about half a stop per unit: positive=warmer, negative=cooler" },
     .{ .name = "color_tint", .text = "Color tint, about half a stop per unit: positive=magenta, negative=green" },
@@ -351,6 +353,7 @@ pub const comments = [_]ParamComment{
     .{ .name = "print_page_size", .text = "Printing: the driver's paper size choice" },
     .{ .name = "print_layout", .text = "Printing: the print size (4x6, 8x10, ...), or page for the printable area" },
     .{ .name = "print_fill", .text = "Printing: fill the print size, trimming the frame, instead of fitting it" },
+    .{ .name = "print_bleed", .text = "Printing on borderless paper: millimetres past the paper's edges (0.5 unless set), or driver for the driver's own overscan" },
     .{ .name = "print_profile", .text = "Printing: the paper's ICC profile by name; empty takes the driver's for the paper" },
     .{ .name = "print_perceptual", .text = "Printing: perceptual rendering intent instead of relative colorimetric" },
     .{ .name = "print_black_point", .text = "Printing: black point compensation; on unless false" },
@@ -764,7 +767,7 @@ fn appendPythonFloat(out: *std.array_list.Managed(u8), value: f64) !void {
 
 test "preserves processing config default order, values, and types" {
     try std.testing.expectEqual(@as(u32, 800), reference_dpi);
-    try std.testing.expectEqual(@as(usize, 31), defaults.len);
+    try std.testing.expectEqual(@as(usize, 32), defaults.len);
     try std.testing.expectEqualStrings("processing.toml", config_file);
 
     try defaultValue("ir_threshold").?.expectEqual(.{ .float = 0.10 });
@@ -801,7 +804,7 @@ test "preserves processing config sections and comments" {
 
     try std.testing.expectEqualStrings("dust_removal", Section.dust_removal.name());
     try std.testing.expectEqualStrings("render", Section.render.name());
-    try std.testing.expectEqual(@as(usize, 51), comments.len);
+    try std.testing.expectEqual(@as(usize, 53), comments.len);
     try std.testing.expect(comment("exact_aspect") != null);
     try std.testing.expectEqualStrings("Active film stock name", comment("stock").?);
     try std.testing.expectEqualStrings("Film base density [R, G, B]", comment("dmin").?);

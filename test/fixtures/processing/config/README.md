@@ -31,5 +31,5 @@ the built-in stock profiles, and these files were rewritten from the Zig
 serializer to match: `render_curve_k` is gone; `render_contrast` (now 1.8),
 the percentile, exposure, temperature, and tint comments describe the
 current display transform; `auto_white_balance`, `film_gamma`, `film_toe`,
-and `dye_crosstalk` are new; and the commented `kodak_gold` and
+`dye_crosstalk`, and `auto_exposure` are new; and the commented `kodak_gold` and
 `kodak_portra` rows hold the measured channel balances.

@@ -151,6 +151,19 @@ Search paths on Linux:
 
 The interpreter ID (e.g., "A1" for the V600) maps to the scanner model; see the product ID table above.
 
+### Capturing Epson Scan 2's Traffic (macOS)
+
+`scripts/interp_shim/` is a capture tool, not part of the build:
+`interp_shim.c` stands in for Epson Scan 2's `Interpreter A1` bundle,
+loads the real one (renamed `Interpreter A1.real`), and logs every
+`INTWrite` and `INTRead` (the ESC/I bytes, which `INTInit`'s callbacks
+then carry over USB) to `/tmp/esci_trace.log` as hex and
+`/tmp/esci_trace.bin` as tagged records (1 write, 2 read; a 4-byte
+little-endian length; the bytes). `shim_install.sh install|uninstall`
+swaps it in and back with sudo. Build the shim as a bundle for the
+interpreter's architecture (`interp_shim.bundle`, which the script copies)
+before installing it.
+
 ## Scan Flow
 
 ### Minimal Scan Sequence

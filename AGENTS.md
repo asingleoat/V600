@@ -31,13 +31,22 @@ diffs for this before committing.
 
 ### Nix and the build environment
 
-- Assume you are inside the project's Nix dev shell and use plain `zig ...`
-  commands. libjpeg, libtiff, libdeflate, Little CMS, SDL3, and Nuklear
-  come from that shell; outside it the build fails at the C libraries.
+- Inside the project's Nix dev shell, use plain `zig ...` commands.
+  libjpeg, libtiff, libdeflate, Little CMS, LibRaw, libjxl, SDL3, and
+  Nuklear come from that shell; outside it the build fails at the C
+  libraries.
+- Outside an interactive dev shell (agents, scripts, editors, a remote
+  copy), run commands through `scripts/devenv.sh`: it captures the shell's
+  environment once with `nix print-dev-env` into `.zig-cache/devenv/` and
+  reuses it until `flake.nix` or `flake.lock` changes or Nix garbage-collects
+  a path it names. It reads a checkout as `git+file` (git's files only); a
+  plain path would copy scans and exports into the store, so it refuses a
+  large tree without `.git`.
 - Do not run `nix develop`, `nix-shell`, `nix build`, or `nix flake check` in
   ordinary build/test loops. If a dependency or the Zig version is missing,
-  edit `flake.nix` (the one dev shell; `shell.nix` only loads it), then stop
-  and ask the owner to reload the shell.
+  edit `flake.nix` (the one dev shell; `shell.nix` only loads it);
+  `scripts/devenv.sh` picks the change up, and an interactive shell needs
+  reloading: tell the owner.
 - No pip, venv, npm, or other package managers.
 
 ## Commands
@@ -50,13 +59,29 @@ diffs for this before committing.
     zig build app-bundle                      # macOS: zig-out/CerealGrain.app and a .dmg to share
     nix build .#cli-static                    # x86-64 Linux: a fully static CLI in result/bin
 
+    scripts/devenv.sh <command>               # any command in the dev shell's environment
+    scripts/check.sh [--quick] [zig options]  # tests, builds, every headless UI smoke
+    scripts/remote-check.sh HOST [options]    # the same on another machine (the Linux build)
+
+`scripts/check.sh` is the full local verification: unit tests, the CLI and
+UI builds, each `native-*-smoke` one at a time with `SDL_VIDEODRIVER=dummy
+SDL_RENDER_DRIVER=software` (without them a smoke opens a real window), and
+the hardware smokes' `*-skip` checks; logs go to `.zig-cache/check/`.
+`scripts/remote-check.sh` copies only the files git sees (never the folder:
+scans and exports stay behind) to `/tmp/cerealgrain-check` on the host
+(`CEREALGRAIN_REMOTE_DIR` moves it) and runs the check there through bash,
+whatever the login shell.
+
+Build options: `-Draw` (LibRaw) and `-Djxl` (libjxl) are on by default and
+off for `-Dstatic`; the static CLI reads TIFF and JPEG only.
+
 GitHub Actions (`.github/workflows/build.yml`) runs the Zig tests on macOS
 and builds the app's disk image and the static Linux CLI on every push; a
 pushed `v*` tag publishes them as a GitHub pre-release.
 
 CLI: `version`, `scanner-contract`,
 `scanner devices|probe|preview|scan|usb-reset|smoke|processing-smoke|macos-smoke`,
-`processing info|detect|rebate|export`,
+`processing info|detect|rebate|export` (`export --positive` for a digital positive),
 `roll start|use|status|scan|export|review|check-frames`,
 `print printers|options|file` (`print file --raster-out FILE` writes the
 page instead of printing it). Build with
@@ -81,7 +106,7 @@ scripts in the scanner tests use `magick` too.
 Environment variables: `CEREALGRAIN_HARDWARE_SMOKE`,
 `CEREALGRAIN_MACOS_HARDWARE_SMOKE`, `CEREALGRAIN_PROCESSING_GPU` (opt-in
 WebGPU processing in the native UI), `CEREALGRAIN_UI_THEME`,
-`CEREALGRAIN_UI_SCALE`, `CEREALGRAIN_UI_WIDE_GAMUT` (`0` keeps the macOS
+`CEREALGRAIN_UI_SCALE`, `CEREALGRAIN_CACHE_DIR`, `CEREALGRAIN_UI_WIDE_GAMUT` (`0` keeps the macOS
 screen sRGB), `CEREALGRAIN_SCANNER_DEVICE_CACHE`,
 `CEREALGRAIN_DATA_DIR` (the UI's folder for scans, exports, and configs).
 
@@ -97,6 +122,9 @@ screen sRGB), `CEREALGRAIN_SCANNER_DEVICE_CACHE`,
                             loaded at run time), PPDs, CUPS raster, print
                             jobs; `print` CLI
       tiff.zig              libtiff wrapper: page layout, metadata tags
+      codecs.zig, codecs/   image formats for digital positives: one file
+                            per format with its library's bindings (tiff,
+                            jpeg + jpeg.c, jxl, raw + raw.c), one `Image`
       scanner/              Linux SANE runtime (linux.zig, sane.zig), macOS
                             interpreter runtime (interpreter_runtime.zig,
                             usb.zig, macos.zig, interpreter.zig), events,
@@ -105,8 +133,11 @@ screen sRGB), `CEREALGRAIN_SCANNER_DEVICE_CACHE`,
                             export, workflow, config; a C helper for
                             libjpeg; optional WebGPU
       ui/                   headless UI state and workers; SDL3/Nuklear
-                            front end in main.zig, render.zig, chrome.zig,
-                            roll_panel.zig
+                            front end in main.zig, render.zig, chrome.zig
+                            (layout), top_bar.zig, filmstrip.zig,
+                            library.zig and library_worker.zig (the
+                            Library), open_dialog.zig,
+                            positive_export_worker.zig, roll_panel.zig
       benchmarks/, tools/   benchmark and WebGPU tool executables
     test/
       fixtures/             committed regression fixtures, originally Python-generated
@@ -115,11 +146,15 @@ screen sRGB), `CEREALGRAIN_SCANNER_DEVICE_CACHE`,
                             original Python implementation (reference only)
 
 Dependency direction: `ui` imports `roll`, `printing`, `processing`,
-`scanner`, and `tiff`; `roll` imports `processing`, `scanner`, and `tiff`;
-`printing` imports `processing` and `tiff`; `processing` and
-`scanner` import only `tiff`. Keep it that way. `processing` and `scanner`
-must not import each other or UI code. `clock.zig` (the monotonic clock) is a
-leaf any of them may import.
+`scanner`, `codecs`, and `tiff`; `roll` imports `processing`, `scanner`, and
+`tiff`; `printing` imports `processing` and `tiff`; `processing` imports
+`codecs` and `tiff`; `scanner` imports only `tiff`; `codecs` imports only
+`tiff` (its TIFF codec wraps it). Keep it that way. `processing` and
+`scanner` must not import each other or UI code. `clock.zig` (the monotonic
+clock) is a leaf any of them may import. No code outside `codecs/` calls a
+codec's library, so a codec can be replaced (by our own, or a shared
+library) or removed by touching its file, its lines in `build.zig`, and the
+format table in `codecs.zig`.
 
 ## Behavior changes and the Python code
 
@@ -158,6 +193,10 @@ leaf any of them may import.
 - Image processing reachable from the native UI runs in worker threads on
   copied inputs. UI code draws and dispatches; it does not implement
   algorithms.
+- The UI never moves under the pointer: nothing in a panel changes height
+  as settings change (no wrapped text that varies with them, no rows that
+  come and go while adjusting). Explanations go in tooltips; passing notes
+  (such as "Dmin estimated") go on the canvas. Keep panel text short.
 - The native UI thread never waits on long work (exports, scans, joining a
   busy thread). Whenever an action is unavailable or the app is waiting, the
   UI says why on screen: what it is waiting for and how far that has got.
@@ -307,7 +346,7 @@ deliberately, not by accident.
   bisected on the measured samples, within two stops of the log-average's
   exposure; compensation still applies on top.
   Then neutral white balance (`neutral_white_balance`, default 1, the
-  Frame view's "Neutral WB"; before temperature/tint, which stay a
+  Edit view's "Neutral WB"; before temperature/tint, which stay a
   deliberate cast on top): the render measures its own nearly neutral
   surfaces (Oklab chroma under 0.07, narrowing to 0.035 over five passes;
   lightness 0.25-0.92; nothing clipped) and takes their average cast out
@@ -326,15 +365,14 @@ deliberately, not by accident.
   print copies get sRGB, colours beyond it brought in at the same Oklab
   lightness and hue. On macOS the UI's renderer draws in extended linear
   sRGB (Metal's half-float layer, which ColorSync shows across a Display P3
-  panel; `ui/chrome.zig` createRenderer): the Frame view's preview and soft
-  proof, and the gallery's wide exports (through their embedded profile),
-  fill Display P3 the same way, as half-float textures; the Strip view's
+  panel; `ui/chrome.zig` createRenderer): the Edit view's preview and soft
+  proof fill Display P3 the same way, as half-float textures; the Strip view's
   preview and the UI's own colours stay sRGB. Elsewhere, or when the
   renderer refuses, every screen image is sRGB.
   Scene contrast is kept, not stretched per frame. A frame crop's white
   balance and exposure are measured on its inner 95% each way, clear of
   film-border slivers. Formulas: `docs/RENDER_TRANSFORM_CLOSED_FORM.md`.
-- Colour contrast (`color_contrast`, on unless false: the Frame view's
+- Colour contrast (`color_contrast`, on unless false: the Edit view's
   "Color contrast", `processing export --color-contrast on`; roll exports
   follow it) is the render's last step, on display light before it is
   quantized (`processing/chroma.zig`). Each image's colourful objects are
@@ -459,19 +497,141 @@ deliberately, not by accident.
   (`roll.json`, `roll.lut.bin`, `strip_NN_*.tiff`, hand-placed framing in
   `strip_NN_*.tiff.frames.json`, `review/`) and
   `frames/<roll>/<roll>_sNN_FF.tif`; the current roll is the `[roll]` key in
-  the scanner config.
-- The UI works on a loaded scan in two views. Strip: the scan as a whole
-  (its frames, the rebate and Dmin, film stock, dust removal, exporting its
-  frames). Frame: one frame at a time, its look (contrast, exposure,
+  the scanner config. A scan outside a roll keeps its hand-placed frames
+  in `<scan>.frames.json` beside it; trashing or deleting a scan takes its
+  sidecars (`.frames.json`, `.adjust.json`, `.processed.json`) with it.
+- The UI's window: a top bar (the views Scan, Library, Edit, Print; the
+  open roll and scan; background work, a scan, a roll's exports, a frame
+  export, the Library reading scans, with Cancel for a scan, whichever view
+  shows; Hide Panel / Show Panel), the control panel docked on the right
+  (Tab hides it), the canvas, and a footer with the latest message alone.
+  Cmd+1 to Cmd+4 (Ctrl elsewhere) pick the view. The Edit view is
+  `.frame` in the code (`ui/frame_view.zig`).
+- The UI explains itself by names and placement, not prose: labelled rows
+  ("Film", "Format", "Apply to"), buttons named for what they do (Detect
+  Frames, Mark Film Base, Edit Frames, Show Exports), no instructions in
+  panels. Tooltips show after the pointer rests 0.7 s on a control
+  (`chrome.tooltip`) and only clarify or give precise definitions.
+  Precise or rarely needed controls (the scanner's tone curve, dust
+  removal's parameters, custom aspects, colour contrast's internals,
+  Auto WB's percentiles, the scan list in the Strip view) sit in
+  Advanced folds, closed until opened; nothing is removed.
+- Print view (the Edit view's Print... button, Cmd+4): the frame being
+  printed (Prev and Next through the scan's frames, or the positives),
+  the printer's settings in the panel, and on the canvas the sheet to
+  scale with its printable area and the frame where `printing.job.layout`
+  puts it: turned a quarter clockwise when its long side runs the other
+  way, trimmed by Fill, cut at the paper's edges when borderless, as the
+  soft proof renders it. Soft proofs show only here; the Edit view shows
+  the plain render.
+- Scan view: the scanner (its name, its state, Reconnect), then the roll
+  session: Open Roll from the pulldown, or New Roll (Name, Film, Format,
+  and the scan settings it takes); with a roll open, Scan Strip and
+  Cancel Scan, Review Page, Show Exports, Close Roll, the export's
+  progress, and each strip's state oldest first, so a new strip adds a
+  row at the end (frames, exported or export due, rings), each with Edit
+  Frames to fix it in the Strip view while the strip is at hand; ring
+  warnings and the last scan's error, in full, come last. Preview and
+  Scan (a scan by hand) and Scan Settings (Mode Color + IR / Color / IR
+  only, DPI, and under Advanced the LUT's tone curve) fold away while a
+  roll is open. An empty canvas offers Preview.
+- Library: every frame of the open roll, or of the scans folder, strip by
+  strip, each with its own look, with each strip's state (frames placed by
+  hand, exported or needing export, Newton's rings) and a mark on frames
+  with a look of their own. A double click or Enter opens a frame in the
+  Edit view; a strip's Edit Frames opens the Strip view, framing, with
+  Done or Esc back. The panel: Open Photos... / Open Photo Folder...,
+  Show Exports (or Back to Scans and Export All for photos), and the
+  selected frame on fixed rows with Edit and Edit Frames. A background worker reads each scan a band of rows at a
+  time (`workflow.streamQuickPreview`, the same preview the Strip view
+  loads, bit for bit), takes its hand framing or detects frames as the
+  Strip view would, measures Dmin from the rebate's rows only, and keeps a
+  2048-pixel copy of the strip for thumbnails; what detection found is
+  cached in `~/Library/Caches/CerealGrain/library` (XDG cache on Linux,
+  `CEREALGRAIN_CACHE_DIR` to move it). The Gallery is gone: exports are a
+  strip's state, and Open Exports Folder shows the files.
+- Digital positives (`processing/positive.zig`): images from a camera,
+  another scanner, or other photo software, in any format `codecs` reads
+  (TIFF, 8- or 16-bit, and JPEG, RGB or greyscale, with their ICC profiles
+  and JPEG's EXIF orientation; JPEG XL through libjxl; camera raws, Sony ARW,
+  DNG, and the rest, through LibRaw), opened
+  where they are (the Library's Open Photos and Open Photo Folder, the system's
+  dialogs through SDL; `cerealgrain-ui --open PATH`; `processing export
+  --positive`). Each file is one frame, whole: no Strip view, film stock,
+  Dmin, dust removal, rings, or film curve, and no filmstrip
+  (the arrow keys, Prev, and Next step through the files). A positive is
+  decoded through its ICC profile (sRGB without one) to linear light in
+  the render's primaries, then its display curve is undone at
+  `render.positive_contrast` (1), giving log exposure; the render takes it
+  with `input = .positive`, skipping the film curve. It renders from the
+  As Shot look (`looks.as_shot`: that contrast, `auto_exposure` 0, both
+  white balances off, no crosstalk) in place of processing.toml's look
+  (its other settings, like `render_primaries`, still apply), with the
+  folder's `look.json` and the file's `<file>.adjust.json` over it
+  (`workflow.positiveRenderOptions`): As Shot reproduces the file (within
+  a few 16-bit levels; on the project's own exports, RMSE under 1 of 65535
+  for an untagged sRGB one and a Rec. 2020 one). `auto_exposure` (0-1, default 1) is
+  how much automatic exposure applies, for film and positives alike.
+  Automatic exposure and white balance measure a positive's log
+  exposures, skipping only pixels at the decoders' black floor (-6, a
+  millionth of white). On a positive, Crosstalk has no dyes to separate
+  and only pushes colours apart, a saturation boost: As Shot and the
+  presets as positives take them (`looks.positivePresets`) leave it at 0.
+  The Edit view's Camera WB (positives only) keeps the white balance the
+  file came with, the camera's for a raw, by turning Auto WB and Neutral
+  WB off; As Shot has it on, Pastel and Vivid use the film-style balance.
+  A camera raw is scene light, not a finished picture: LibRaw demosaics it
+  in the camera's white balance to linear Rec. 2020, 16-bit, with the
+  sensor's clipping point at 1 (highlights clipped to white, no automatic
+  brightening, turned upright; half size for previews), and
+  `positive.raw_baseline_stops` (+1.2) raises it to exposure, where the
+  camera meters mid grey: on the owner's A7R III ARWs (`scans/raw/`,
+  APS-C crop mode) that matched the mean light of the camera's own JPEGs
+  within 0.1 stop. Raws start from `looks.as_shot_raw`, As Shot with
+  Standard's display curve (contrast 1.8), since there is no curve to undo.
+  Exports go to `frames/<folder>/<file stem>.tif` for a TIFF and
+  `<file stem>_<extension>.tif` for other formats (a raw and the camera's
+  JPEG beside it export apart), 16-bit in the render's
+  space with its ICC profile, from a background worker
+  (`ui/positive_export_worker.zig`, which can print after); the Library
+  counts a positive exported when that file exists, due again when its
+  look changed after.
+- The UI works on a loaded scan in two views. Strip (framing): the scan as a whole
+  (its frames, the film base (rebate) and Dmin, film stock, dust removal,
+  exporting its frames). Edit: one frame at a time, its look (contrast, exposure,
   colour balance, colour contrast) previewed live: the frame cut from the
   strip preview and rendered as its export is (`ui/frame_view.zig`,
-  `ui/frame_preview_worker.zig`), with Export This Frame. A frame's look is
+  `ui/frame_preview_worker.zig`), with Export This Frame, and under it a
+  filmstrip of every frame's thumbnail with its own look, rendered in a
+  worker from a small copy of each frame (`ui/filmstrip.zig`); the arrow
+  keys step through the frames. A frame's look is
   its own overrides of processing.toml's render settings, kept beside the
   scan by the frames' order in `<scan>.adjust.json`
-  (`processing/frame_adjust.zig`); every export path applies them (the
-  Strip and Frame views, `processing export`, roll exports), and a roll
-  strip whose looks changed since its export counts as needing one.
-  Built-in looks (`processing/looks.zig`, the Frame view's Preset buttons)
+  (`processing/frame_adjust.zig`). Under it is the roll's or folder's look,
+  the same kind of overrides in `look.json` in the scan's folder. A frame
+  renders in layers (`workflow.layeredRenderOptions`): processing.toml's
+  settings, the folder's look mixed over them at its Strength, the
+  frame's own over that at its Strength, its own settings sitting on the
+  folder's look as mixed. Every export path applies them (the Strip and
+  Edit views, `processing export`, roll exports, the Library's
+  thumbnails), and a roll strip whose looks, or the roll's look, changed
+  since its export counts as needing one (a roll without a look hashes
+  as before). The Edit view edits either look (Apply to: This Frame, or the
+  roll's), marks each setting by where its value comes from (its own,
+  click to drop it; the roll's; the defaults), undoes and redoes each
+  frame's and the roll's edits apart (Cmd+Z, Cmd+Shift+Z; an edit counts
+  once the mouse is up), copies and pastes looks (Cmd+C, Cmd+V; also on
+  the Library's selected frame), shows the frame one look down while `\`
+  is held, and compares two looks on the frame side by side: Pin This
+  Look (P) keeps the look as it renders now on the left, as a reference,
+  while edits show on the right; Pin Again moves the reference, Esc or
+  Close ends it, and another frame or image drops it. Frames are not
+  compared with each other.
+  Every look setting has a control in the Edit view, so a look holds no
+  hidden state: setting the controls back undoes a preset. The panel is
+  the same for film and positives: Film gamma and Film toe show greyed
+  for a positive, which skips the film curve.
+  Built-in looks (`processing/looks.zig`, the Edit view's Preset buttons)
   are complete sets of those settings (unnamed ones at Standard's, so a
   look depends on neither the defaults nor processing.toml): Pastel
   (highlights at 0.84, soft contrast, a warm cast, colour contrast with a
@@ -498,7 +658,7 @@ deliberately, not by accident.
   give exact-aspect copies. Sizes are common lab prints and the paper Epson's
   EcoTank photo printers take; resolutions are 300 dpi (labs) and 360 or 720
   (Epson's printer drivers).
-- Printing (macOS for now; `printing/`, the Frame view's Print section,
+- Printing (macOS for now; `printing/`, the Print view,
   `cerealgrain print file`): the app converts the frame to the printer's
   ICC profile for the chosen paper and sends CUPS raster to the queue,
   with the driver's own colour adjustment turned off (a PPD choice named
@@ -513,7 +673,16 @@ deliberately, not by accident.
   (resolution, paper size, borderless overscan by
   cupsBorderlessScalingFactor, and what each choice's setpagedevice code
   sets, Epson's cupsCompression per resolution): `cupsfilter -m
-  application/vnd.cups-raster` on any PDF shows it. The paper's profile
+  application/vnd.cups-raster` on any PDF shows it. On borderless paper
+  the raster keeps that overscanned size, but the print stays at its true
+  size and runs only `print_bleed` millimetres past the paper's edges
+  where it reaches them (0.5 unless set; the Print panel's Bleed,
+  `print file --bleed`), the rest of the overscan white: the driver's own
+  overscan (`print_bleed = "driver"`) enlarges the whole print by its
+  factor, 6% on Epson's 4x6, and so cuts 3-4 mm off every side. Raster
+  goes in at the PPD's resolutions (720 dpi at most on the ET-8500); the
+  spec sheet's 5760 x 1440 is the head's dot placement, which the driver
+  reaches from that raster at the higher print qualities. The paper's profile
   defaults to the driver's that matches the paper's name; ColorSync's
   installed printer profiles are offered too. Soft proof previews the
   frame through the profile, optionally on the paper's own white.

@@ -114,6 +114,8 @@ pub const Context = struct {
     rects: []processing_export.FrameRect,
     /// The frames' own looks, by index into `rects`.
     frame_adjustments: []processing_frame_adjust.Adjustments,
+    /// The roll's or folder's look under them.
+    folder_look: processing_frame_adjust.Adjustments,
     frame_number_offset: usize,
     outputs: processing_export.OutputSelection,
     active_stock: ?[]u8,
@@ -127,6 +129,8 @@ pub const Context = struct {
     rgb_page: ?tiff.RgbPageWithMetadata = null,
     /// A print to send once the frame is written.
     print: ?print_order.PrintOrder = null,
+    /// A frame exported on its own replaces its earlier export.
+    replace_existing: bool = false,
     total_seconds_override: ?f64 = null,
     result: ?processing_workflow.ExportWorkflowResult = null,
     error_detail: []const u8 = "",
@@ -244,7 +248,6 @@ pub const Worker = struct {
                 ) catch "Export complete";
                 emitExportComplete(context.output_dir, result.files.len);
                 model.finishProcessExport(message, result.files.len);
-                _ = model.refreshGalleryFilesPreservingStatus(self.allocator, self.io) catch false;
             }
         } else {
             emitExportError("export", "export produced no result");
@@ -283,7 +286,7 @@ pub const Worker = struct {
         errdefer self.allocator.free(owned_adjustments);
 
         const active_stock_name = if (request.outputs.needInvert())
-            processingConfigActiveStock(&model.processing_config)
+            model.activeStock()
         else
             null;
         const owned_active_stock = if (active_stock_name) |name| try self.allocator.dupe(u8, name) else null;
@@ -318,6 +321,7 @@ pub const Worker = struct {
             .basename = owned_basename,
             .rects = owned_rects,
             .frame_adjustments = owned_adjustments,
+            .folder_look = model.folder_look,
             .frame_number_offset = first,
             .outputs = request.outputs,
             .active_stock = owned_active_stock,
@@ -330,6 +334,7 @@ pub const Worker = struct {
             .invert_request = model.processing_gpu_request,
             .rgb_page = cached_rgb_page,
             .print = if (controls.print) |order| order.* else null,
+            .replace_existing = controls.only_frame != null,
             .done = &self.done,
             .failed = &self.failed,
             .event_queue = &self.event_queue,
@@ -424,7 +429,9 @@ fn runProcessingExport(context: *Context) !void {
             .current_dpi = context.current_dpi,
             .config_overrides = context.config_overrides,
             .frame_adjustments = context.frame_adjustments,
+            .folder_look = context.folder_look,
             .frame_number_offset = context.frame_number_offset,
+            .replace_existing = context.replace_existing,
             .invert_request = context.invert_request,
             .total_seconds_override = context.total_seconds_override,
             .progress_sink = .{
@@ -450,7 +457,9 @@ fn runProcessingExport(context: *Context) !void {
         .current_dpi = context.current_dpi,
         .config_overrides = context.config_overrides,
         .frame_adjustments = context.frame_adjustments,
+        .folder_look = context.folder_look,
         .frame_number_offset = context.frame_number_offset,
+        .replace_existing = context.replace_existing,
         .invert_request = context.invert_request,
         .total_seconds_override = context.total_seconds_override,
         .progress_sink = .{
@@ -555,13 +564,6 @@ fn boolText(value: bool) []const u8 {
 fn currentProcessingImagePath(model: *const ui_state.State) ?[]const u8 {
     if (model.processing.image_idx >= model.processing_images.paths.len) return null;
     return model.processing_images.paths[model.processing.image_idx];
-}
-
-fn processingConfigActiveStock(loaded: *const processing_config.LoadedConfig) ?[]const u8 {
-    const entry = loaded.entry("stock") orelse return null;
-    if (std.meta.activeTag(entry.value) != .string) return null;
-    const stock = entry.value.string.slice();
-    return if (stock.len == 0) null else stock;
 }
 
 fn copyConfigOverrides(
@@ -754,9 +756,6 @@ test "process export worker keeps UI state live and rejects duplicate starts" {
     defer allocator.free(expected);
     try std.testing.expectEqualStrings(expected, model.status);
     try std.testing.expectApproxEqAbs(0.2, model.processing.dmin.?[1], 0.0);
-    try std.testing.expectEqual(@as(usize, 1), model.gallery_files.files.len);
-    try std.testing.expectEqualStrings("roll_01_inv.tif", model.gallery_files.files[0]);
-    try std.testing.expectEqualStrings(expected, model.galleryInfo().status);
 }
 
 test "process export worker rejects successful result when reported file is absent" {
@@ -800,7 +799,6 @@ test "process export worker rejects successful result when reported file is abse
     );
     defer allocator.free(expected_status);
     try std.testing.expectEqualStrings(expected_status, model.status);
-    try std.testing.expectEqual(@as(usize, 0), model.gallery_files.files.len);
 }
 
 test "process export worker copies resident RGB page into workflow context" {

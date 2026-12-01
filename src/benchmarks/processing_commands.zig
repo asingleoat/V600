@@ -64,6 +64,7 @@ pub fn main(init: std.process.Init) !void {
     var preview: ?workflow.QuickPreview = null;
     if (shouldRun(options.case_filter, "load_preview") or
         shouldRun(options.case_filter, "load_preview_breakdown") or
+        shouldRun(options.case_filter, "stream_preview") or
         shouldRun(options.case_filter, "inverted_preview") or
         shouldRun(options.case_filter, "process_result_cache_repeat") or
         shouldRun(options.case_filter, "inverted_preview_cpu_vs_gpu") or
@@ -93,6 +94,25 @@ pub fn main(init: std.process.Init) !void {
         }
         if (shouldRun(options.case_filter, "load_preview_breakdown")) {
             try benchLoadPreviewBreakdown(allocator, stdout, options.scan_path, loaded, elapsed);
+        }
+        if (shouldRun(options.case_filter, "stream_preview")) {
+            // The Library's path: the same preview read a band at a time.
+            const stream_started = monotonicNowNs();
+            const streamed = try workflow.streamQuickPreview(allocator, options.scan_path, 8192);
+            defer streamed.deinit(allocator);
+            const stream_elapsed = monotonicNowNs() - stream_started;
+            const raw_diff = try compareU16(loaded.preview_raw, streamed.preview_raw);
+            const rgb_diff = try compareU8(loaded.preview_rgb8, streamed.preview_rgb8);
+            try stdout.print("stream_preview,{s},{d},{d},{d},{d},load_us={d};raw_mismatches={d};rgb8_mismatches={d}\n", .{
+                options.scan_path,
+                streamed.preview_width,
+                streamed.preview_height,
+                streamed.preview_width * streamed.preview_height,
+                stream_elapsed / std.time.ns_per_us,
+                elapsed / std.time.ns_per_us,
+                raw_diff.mismatches,
+                rgb_diff.mismatches,
+            });
         }
     }
     defer if (preview) |loaded| loaded.deinit(allocator);

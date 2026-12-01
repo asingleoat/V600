@@ -20,7 +20,7 @@ in git history; its dated entries run from 2026-05-15 to 2026-05-23.
   (scalar fallback kept, same fixtures), then GPU for parallel image
   transforms whose CPU version is accepted.
 - No GPU work on control paths: scanner startup, command planning, config
-  I/O, TIFF metadata, gallery filesystem work, Nuklear layout.
+  I/O, TIFF metadata, library filesystem work, Nuklear layout.
 - UI rendering stays separate from processing acceleration. WebGPU is an
   optional processing backend, not a required runtime dependency; the CPU
   path stays for tests and fallback.

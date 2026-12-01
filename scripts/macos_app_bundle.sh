@@ -110,6 +110,14 @@ while [ -s "$work/queue" ]; do
         echo "app-bundle: cannot find $ref, needed by $origin" >&2
         exit 1
       fi
+      case $(basename "$path") in
+        # Nix's libiconv on macOS is Apple's own (libiconv-109, partly
+        # APSL), which macOS ships: load the system's instead of a copy.
+        libiconv.2.dylib | libcharset.1.dylib)
+          quiet install_name_tool -change "$ref" "/usr/lib/$(basename "$path")" "$image"
+          continue
+          ;;
+      esac
       real=$(realpath "$path")
       name=$(awk -v real="$real" '$1 == real { print $2 }' "$work/copied")
       if [ -z "$name" ]; then
@@ -151,6 +159,10 @@ license_dir() {
     *libz.*) echo zlib ;;
     *libusb-1.0.*) echo libusb ;;
     *liblcms2.*) echo lcms2 ;;
+    *libraw_r.*) echo libraw ;;
+    *libjxl.* | *libjxl_cms.* | *libjxl_threads.*) echo libjxl ;;
+    *libbrotli*) echo brotli ;;
+    *libintl.*) echo gettext ;;
     *) return 1 ;;
   esac
 }

@@ -31,5 +31,6 @@ with tempfile.TemporaryDirectory() as td:
 PY
 ```
 
-The Zig app has since added a `[roll]` section (the current roll's name),
-appended to all three fixtures by hand; the Python settings never had it.
+The Zig app has since added a `[roll]` section (the current roll's name)
+and the `[scan]` key `exposure` (the film LUT's stretch), added to all
+three fixtures by hand; the Python settings never had them.

@@ -28,6 +28,7 @@ pub const ScannerConfig = struct {
     dpi: u32 = 3200,
     mode: FixedString = FixedString.init("rgb+ir"),
     autoselect: bool = true,
+    exposure: FixedString = FixedString.init("affine"),
     sel_x_in: f64 = 0.0,
     sel_y_in: f64 = 0.0,
     sel_w_in: f64 = 0.0,
@@ -43,6 +44,7 @@ pub const ActiveKeys = struct {
     dpi: bool = false,
     mode: bool = false,
     autoselect: bool = false,
+    exposure: bool = false,
     sel_x_in: bool = false,
     sel_y_in: bool = false,
     sel_w_in: bool = false,
@@ -70,6 +72,10 @@ pub const LoadedConfig = struct {
         if (updates.active.autoselect) {
             self.values.autoselect = updates.values.autoselect;
             self.active.autoselect = true;
+        }
+        if (updates.active.exposure) {
+            self.values.exposure = updates.values.exposure;
+            self.active.exposure = true;
         }
         if (updates.active.sel_x_in) {
             self.values.sel_x_in = updates.values.sel_x_in;
@@ -114,6 +120,7 @@ const Param = enum {
     dpi,
     mode,
     autoselect,
+    exposure,
     sel_x_in,
     sel_y_in,
     sel_w_in,
@@ -178,7 +185,7 @@ pub fn serialize(allocator: std.mem.Allocator, loaded: LoadedConfig) ![]u8 {
     var out = std.array_list.Managed(u8).init(allocator);
     errdefer out.deinit();
 
-    try appendSection(&out, "scan", loaded, &.{ .dpi, .mode, .autoselect });
+    try appendSection(&out, "scan", loaded, &.{ .dpi, .mode, .autoselect, .exposure });
     try appendSection(&out, "selection", loaded, &.{ .sel_x_in, .sel_y_in, .sel_w_in, .sel_h_in });
     try appendSection(&out, "detection", loaded, &.{ .detect_pad, .detect_min_area });
     try appendSection(&out, "preview", loaded, &.{.preview_dpi});
@@ -209,6 +216,7 @@ fn appendTomlValue(out: *std.array_list.Managed(u8), values: ScannerConfig, para
         .dpi => try out.print("{d}", .{values.dpi}),
         .mode => try out.print("\"{s}\"", .{values.mode.slice()}),
         .autoselect => try out.print("{s}", .{if (values.autoselect) "true" else "false"}),
+        .exposure => try out.print("\"{s}\"", .{values.exposure.slice()}),
         .sel_x_in => try appendFloat(out, values.sel_x_in),
         .sel_y_in => try appendFloat(out, values.sel_y_in),
         .sel_w_in => try appendFloat(out, values.sel_w_in),
@@ -242,6 +250,10 @@ fn applyValue(loaded: *LoadedConfig, param: Param, value: []const u8) !void {
         .autoselect => {
             loaded.values.autoselect = try parseTomlBool(value);
             loaded.active.autoselect = true;
+        },
+        .exposure => {
+            try loaded.values.exposure.set(try parseTomlString(value));
+            loaded.active.exposure = true;
         },
         .sel_x_in => {
             loaded.values.sel_x_in = try std.fmt.parseFloat(f64, value);
@@ -320,6 +332,7 @@ fn paramByKey(key: []const u8) ?Param {
     if (std.mem.eql(u8, key, "dpi")) return .dpi;
     if (std.mem.eql(u8, key, "mode")) return .mode;
     if (std.mem.eql(u8, key, "autoselect")) return .autoselect;
+    if (std.mem.eql(u8, key, "exposure")) return .exposure;
     if (std.mem.eql(u8, key, "sel_x_in")) return .sel_x_in;
     if (std.mem.eql(u8, key, "sel_y_in")) return .sel_y_in;
     if (std.mem.eql(u8, key, "sel_w_in")) return .sel_w_in;
@@ -337,6 +350,7 @@ fn keyName(param: Param) []const u8 {
         .dpi => "dpi",
         .mode => "mode",
         .autoselect => "autoselect",
+        .exposure => "exposure",
         .sel_x_in => "sel_x_in",
         .sel_y_in => "sel_y_in",
         .sel_w_in => "sel_w_in",
@@ -354,6 +368,7 @@ fn comment(param: Param) []const u8 {
         .dpi => "Scan resolution (800, 1200, 1600, 3200, 6400)",
         .mode => "Scan mode: rgb+ir, rgb, ir",
         .autoselect => "Auto-detect film area on preview",
+        .exposure => "Film LUT stretch (macOS): affine (film black to white) or linear (zero to film white)",
         .sel_x_in => "Selection X offset (inches)",
         .sel_y_in => "Selection Y offset (inches)",
         .sel_w_in => "Selection width (inches)",
@@ -371,6 +386,7 @@ fn isActive(active: ActiveKeys, param: Param) bool {
         .dpi => active.dpi,
         .mode => active.mode,
         .autoselect => active.autoselect,
+        .exposure => active.exposure,
         .sel_x_in => active.sel_x_in,
         .sel_y_in => active.sel_y_in,
         .sel_w_in => active.sel_w_in,
@@ -494,4 +510,15 @@ test "malformed scanner config loads as defaults like Python load_config excepti
 
 fn readFixture(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(4096));
+}
+
+test "the scan exposure mode saves and loads" {
+    var updates = LoadedConfig{};
+    try updates.values.exposure.set("linear");
+    updates.active.exposure = true;
+    const text = try serialize(std.testing.allocator, updates);
+    defer std.testing.allocator.free(text);
+    const loaded = parseText(text);
+    try std.testing.expect(loaded.active.exposure);
+    try std.testing.expectEqualStrings("linear", loaded.values.exposure.slice());
 }

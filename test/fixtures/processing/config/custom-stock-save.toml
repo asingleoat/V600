@@ -30,6 +30,8 @@ stock = "custom_c41"
 # render_percentile_hi = 96.7
 # Exposure in stops on top of automatic exposure: positive=brighter
 # exposure_compensation = 0.0
+# How much automatic exposure applies: 0=none (the image's own), 1=full
+# auto_exposure = 1.0
 # Automatic exposure puts the frame's 99th-percentile lightness here (Oklab L, e.g. 0.84) instead of the average at 18% grey; 0 = off
 # render_highlight_target = 0.84
 # Color temperature, about half a stop per unit: positive=warmer, negative=cooler

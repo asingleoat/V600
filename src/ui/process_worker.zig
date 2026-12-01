@@ -37,6 +37,8 @@ pub const Context = struct {
     preview: ?processing_workflow.QuickPreview = null,
     rgb_page: ?tiff.RgbPageWithMetadata = null,
     rgb_page_cache_hit: bool = false,
+    /// A digital positive, read through the codecs.
+    positive: bool = false,
     options: processing_workflow.AutoDetectOptions = .{},
     scale_percent: f64 = 0.0,
     rotation: i32 = ui_state.default_process_output_rotation,
@@ -169,7 +171,8 @@ pub const Worker = struct {
                 &owned_preview,
             );
         }
-        var cached_rgb_page = try getCachedRgbPage(self.allocator, self.io, model, path);
+        const positive = model.isPositive();
+        var cached_rgb_page = if (positive) null else try getCachedRgbPage(self.allocator, self.io, model, path);
         errdefer if (cached_rgb_page) |page| page.deinit(self.allocator);
         const generation = model.beginProcessingImageLoadRequest(path, index);
         const context = try self.createContext(.{
@@ -180,6 +183,7 @@ pub const Worker = struct {
             .preview_size = preview_size,
             .rgb_page = cached_rgb_page,
             .rgb_page_cache_hit = cached_rgb_page != null,
+            .positive = positive,
         });
         cached_rgb_page = null;
         errdefer self.destroyContext(context);
@@ -419,6 +423,7 @@ pub const Worker = struct {
             .preview = request.preview,
             .rgb_page = request.rgb_page,
             .rgb_page_cache_hit = request.rgb_page_cache_hit,
+            .positive = request.positive,
             .options = request.options,
             .scale_percent = request.scale_percent,
             .rotation = request.rotation,
@@ -464,6 +469,8 @@ const StartRequest = struct {
     preview: ?processing_workflow.QuickPreview = null,
     rgb_page: ?tiff.RgbPageWithMetadata = null,
     rgb_page_cache_hit: bool = false,
+    /// A digital positive, read through the codecs.
+    positive: bool = false,
     options: processing_workflow.AutoDetectOptions = .{},
     scale_percent: f64 = 0.0,
     rotation: i32 = ui_state.default_process_output_rotation,
@@ -487,6 +494,10 @@ fn threadMain(context: *Context) void {
 fn runProcessOperation(context: *Context) !void {
     switch (context.operation) {
         .load_image => {
+            if (context.positive) {
+                context.preview = try processing_workflow.loadPositivePreview(context.allocator, context.path, context.preview_size);
+                return;
+            }
             if (context.rgb_page) |page| {
                 context.preview = try processing_workflow.quickPreviewFromLoadedRgbPage(
                     context.allocator,

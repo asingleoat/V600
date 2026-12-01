@@ -12,6 +12,8 @@ const print = @import("print.zig");
 const tiff = @import("../tiff.zig");
 const webgpu = @import("webgpu.zig");
 const workflow = @import("workflow.zig");
+const positive = @import("positive.zig");
+const codecs = @import("../codecs.zig");
 
 pub const CommandTag = enum {
     info,
@@ -73,6 +75,9 @@ pub const ExportOptions = struct {
     reduce_rings: ?bool = null,
     /// Overrides the config's `color_contrast`.
     color_contrast: ?bool = null,
+    /// The input is a digital positive: the whole image is one frame,
+    /// rendered from As Shot with its folder's look and its own.
+    positive: bool = false,
 };
 
 pub const ProcessingCommand = union(CommandTag) {
@@ -328,6 +333,8 @@ fn parseExportArgs(argv: []const []const u8) !ExportOptions {
             options.outputs.ir_inv = true;
         } else if (std.mem.eql(u8, arg, "--no-ir-inv")) {
             options.outputs.ir_inv = false;
+        } else if (std.mem.eql(u8, arg, "--positive")) {
+            options.positive = true;
         } else if (std.mem.eql(u8, arg, "--inv-only")) {
             options.outputs.inv_only = true;
         } else if (std.mem.eql(u8, arg, "--no-inv-only")) {
@@ -384,7 +391,7 @@ fn parseExportArgs(argv: []const []const u8) !ExportOptions {
         }
     }
     if (options.input.len == 0) return error.MissingInputPath;
-    if (options.frame_count == 0) return error.MissingFrameSpec;
+    if (options.frame_count == 0 and !options.positive) return error.MissingFrameSpec;
     if (!options.outputs.any()) return error.NoExportOutputsSelected;
     _ = frames.formatByName(options.format) orelse return error.InvalidFilmFormat;
     return options;
@@ -513,6 +520,21 @@ fn runRebate(allocator: std.mem.Allocator, io: std.Io, options: RebateOptions, s
     try stdout.print("{{\"ok\":true,\"dmin\":[{d},{d},{d}]}}\n", .{ dmin[0], dmin[1], dmin[2] });
 }
 
+fn runPositiveExport(allocator: std.mem.Allocator, io: std.Io, options: ExportOptions, overrides: []const config.Override, stdout: anytype) !void {
+    try std.Io.Dir.cwd().createDirPath(io, options.output_dir);
+    const adjustments = try frame_adjust.load(allocator, io, options.input);
+    defer allocator.free(adjustments);
+    const folder_look = try frame_adjust.loadFolderLook(allocator, io, options.input);
+    const render_options = workflow.positiveRenderOptions(null, overrides, folder_look, adjustments, 0, codecs.sceneLinear(options.input));
+    const output = if (options.basename) |basename|
+        try std.fmt.allocPrint(allocator, "{s}/{s}.tif", .{ options.output_dir, basename })
+    else
+        try positive.outputPath(allocator, options.output_dir, options.input);
+    defer allocator.free(output);
+    try positive.exportPositive(allocator, options.input, output, render_options);
+    try stdout.print("{{\"message\":\"Exported 1 file to {s}/\",\"files\":[\"{s}\"]}}\n", .{ options.output_dir, std.fs.path.basename(output) });
+}
+
 fn runExport(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -524,6 +546,7 @@ fn runExport(
     const loaded_config = try config.loadFile(allocator, io, options.config_path);
     var override_buffer: [config.max_entries]config.Override = undefined;
     const overrides = loaded_config.overrides(&override_buffer);
+    if (options.positive) return runPositiveExport(allocator, io, options, overrides, stdout);
     const stock_name = options.film_stock orelse loaded_config.activeStock() orelse "kodak_gold";
     const stock = loaded_config.availableStock(stock_name) orelse return error.UnknownFilmStock;
 
@@ -584,6 +607,8 @@ fn runExport(
     // Frames keep their own looks beside the scan (`<scan>.adjust.json`).
     const adjustments = try frame_adjust.load(allocator, io, options.input);
     defer allocator.free(adjustments);
+    // And the folder's look (`look.json`) under them.
+    const folder_look = try frame_adjust.loadFolderLook(allocator, io, options.input);
     const print_spec = printSpecFor(print.specForConfig(overrides), options.print_size, options.print_dpi);
     const ir_scale_x = if (aligned_ir) |ir| @as(f64, @floatFromInt(ir.width)) / @as(f64, @floatFromInt(pages.rgb.width)) else 1.0;
     const ir_scale_y = if (aligned_ir) |ir| @as(f64, @floatFromInt(ir.height)) / @as(f64, @floatFromInt(pages.rgb.height)) else 1.0;
@@ -645,7 +670,7 @@ fn runExport(
                 .film_stock = stock_name,
                 .stock_coeffs = stock.coeffs,
                 .dmin = dmin,
-                .render_options = workflow.frameRenderOptionsWith(current_dpi, overrides, adjustments, frame_index, options.color_contrast),
+                .render_options = workflow.layeredRenderOptions(current_dpi, overrides, folder_look, adjustments, frame_index, options.color_contrast),
                 .ir_clean_options = ir_clean_options,
                 .invert_request = processing_gpu_request,
                 .random = prng.random(),

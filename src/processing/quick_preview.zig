@@ -47,7 +47,7 @@ pub fn build(
     const bytes_per_sample: usize = source.bits_per_sample / 8;
     if (source.data.len != source.width * source.height * source.channels * bytes_per_sample) return error.InvalidPreviewSource;
 
-    var stage = monotonicNowNs();
+    const stage = monotonicNowNs();
     const small = try allocator.alloc(u16, pixel_count * source.channels);
     defer allocator.free(small);
     if (source.bits_per_sample == 16) {
@@ -57,16 +57,36 @@ pub fn build(
         const small8 = try allocator.alloc(u8, pixel_count * source.channels);
         defer allocator.free(small8);
         try resizeArea(u8, allocator, source.data, source.width, source.height, source.channels, small8, width, height);
-        // 8-bit scans keep 8-bit display values; the raw preview spreads
-        // them over 16 bits.
-        for (small8, small) |value, *out| out.* = @as(u16, value) * 257;
+        spread8(small8, small);
     }
     if (timings) |t| t.resize_ns += monotonicNowNs() - stage;
+    try finish(allocator, small, source.channels, width, height, raw, rgb8, timings);
+}
 
-    stage = monotonicNowNs();
+/// 8-bit scans keep 8-bit display values; the raw preview spreads them
+/// over 16 bits.
+pub fn spread8(small8: []const u8, small: []u16) void {
+    for (small8, small) |value, *out| out.* = @as(u16, value) * 257;
+}
+
+/// The rest of `build`, from the scan already scaled down to `small`
+/// (`channels` samples a pixel, 8-bit scans spread by `spread8`).
+pub fn finish(
+    allocator: std.mem.Allocator,
+    small: []const u16,
+    channels: usize,
+    width: usize,
+    height: usize,
+    raw: []u16,
+    rgb8: []u8,
+    timings: ?*Timings,
+) !void {
+    const pixel_count = width * height;
+    if (small.len != pixel_count * channels or raw.len != pixel_count * 3 or rgb8.len != pixel_count * 3) return error.InvalidPreviewSize;
+    var stage = monotonicNowNs();
     for (0..pixel_count) |pixel| {
         for (0..3) |channel| {
-            const value = small[pixel * source.channels + if (source.channels == 1) 0 else channel];
+            const value = small[pixel * channels + if (channels == 1) 0 else channel];
             raw[pixel * 3 + channel] = value;
             rgb8[pixel * 3 + channel] = @intCast(value >> 8);
         }
@@ -296,30 +316,7 @@ fn AreaContext(comptime T: type) type {
                 const source_rows, const betas = self.y.entries(dy);
                 for (source_rows, betas, 0..) |sy, beta, index| {
                     const source_row = self.src[sy * self.src_row_len ..][0..self.src_row_len];
-                    if (self.channels == 3) {
-                        for (0..self.x.spans.len) |dx| {
-                            const columns, const alphas = self.x.entries(dx);
-                            var r: f32 = 0.0;
-                            var g: f32 = 0.0;
-                            var b: f32 = 0.0;
-                            for (columns, alphas) |sx, alpha| {
-                                const pixel = source_row[sx * 3 ..][0..3];
-                                r += @as(f32, @floatFromInt(pixel[0])) * alpha;
-                                g += @as(f32, @floatFromInt(pixel[1])) * alpha;
-                                b += @as(f32, @floatFromInt(pixel[2])) * alpha;
-                            }
-                            buf[dx * 3] = r;
-                            buf[dx * 3 + 1] = g;
-                            buf[dx * 3 + 2] = b;
-                        }
-                    } else {
-                        for (buf, 0..) |*out, dx| {
-                            const columns, const alphas = self.x.entries(dx);
-                            var value: f32 = 0.0;
-                            for (columns, alphas) |sx, alpha| value += @as(f32, @floatFromInt(source_row[sx])) * alpha;
-                            out.* = value;
-                        }
-                    }
+                    acrossRow(T, self.x, self.channels, source_row, buf);
                     if (index == 0) {
                         for (sum, buf) |*total, value| total.* = beta * value;
                     } else {
@@ -329,6 +326,181 @@ fn AreaContext(comptime T: type) type {
                 const out = self.dst[dy * self.row_len ..][0..self.row_len];
                 for (out, sum) |*value, total| value.* = saturateRound(T, total);
             }
+        }
+    };
+}
+
+/// One source row summed across into `buf`, each output pixel weighing the
+/// source pixels under it, in f32 in OpenCV's order.
+fn acrossRow(comptime T: type, x: AreaTable, channels: usize, source_row: []const T, buf: []f32) void {
+    if (channels == 3) {
+        for (0..x.spans.len) |dx| {
+            const columns, const alphas = x.entries(dx);
+            var r: f32 = 0.0;
+            var g: f32 = 0.0;
+            var b: f32 = 0.0;
+            for (columns, alphas) |sx, alpha| {
+                const pixel = source_row[sx * 3 ..][0..3];
+                r += @as(f32, @floatFromInt(pixel[0])) * alpha;
+                g += @as(f32, @floatFromInt(pixel[1])) * alpha;
+                b += @as(f32, @floatFromInt(pixel[2])) * alpha;
+            }
+            buf[dx * 3] = r;
+            buf[dx * 3 + 1] = g;
+            buf[dx * 3 + 2] = b;
+        }
+    } else {
+        for (buf, 0..) |*out, dx| {
+            const columns, const alphas = x.entries(dx);
+            var value: f32 = 0.0;
+            for (columns, alphas) |sx, alpha| value += @as(f32, @floatFromInt(source_row[sx])) * alpha;
+            out.* = value;
+        }
+    }
+}
+
+/// `resizeArea` fed a band of source rows at a time, from the top, so the
+/// source need not be held whole; the result is the same, bit for bit.
+pub fn AreaStream(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        src_width: usize,
+        src_height: usize,
+        channels: usize,
+        dst: []T,
+        dst_width: usize,
+        dst_height: usize,
+        /// Whole-number scales: the block size, and each output row's
+        /// running totals.
+        block: ?[2]usize,
+        totals: []u64,
+        x: ?AreaTable,
+        y: ?AreaTable,
+        /// The horizontal pass of the current source row, and the running
+        /// sums of the (at most two) output rows it falls in.
+        buf: []f32,
+        sums: [2][]f32,
+        next_row: usize = 0,
+
+        pub fn init(allocator: std.mem.Allocator, src_width: usize, src_height: usize, channels: usize, dst: []T, dst_width: usize, dst_height: usize) !Self {
+            const row_len = dst_width * channels;
+            const scale_x = 1.0 / (@as(f64, @floatFromInt(dst_width)) / @as(f64, @floatFromInt(src_width)));
+            const scale_y = 1.0 / (@as(f64, @floatFromInt(dst_height)) / @as(f64, @floatFromInt(src_height)));
+            const whole_x = roundHalfEven(f64, scale_x);
+            const whole_y = roundHalfEven(f64, scale_y);
+            var self = Self{
+                .src_width = src_width,
+                .src_height = src_height,
+                .channels = channels,
+                .dst = dst,
+                .dst_width = dst_width,
+                .dst_height = dst_height,
+                .block = null,
+                .totals = &.{},
+                .x = null,
+                .y = null,
+                .buf = &.{},
+                .sums = .{ &.{}, &.{} },
+            };
+            errdefer self.deinit(allocator);
+            if (@abs(scale_x - whole_x) < std.math.floatEps(f64) and @abs(scale_y - whole_y) < std.math.floatEps(f64)) {
+                self.block = .{ @intFromFloat(whole_x), @intFromFloat(whole_y) };
+                self.totals = try allocator.alloc(u64, row_len);
+                @memset(self.totals, 0);
+                return self;
+            }
+            self.x = try areaTable(allocator, src_width, dst_width, scale_x);
+            self.y = try areaTable(allocator, src_height, dst_height, scale_y);
+            self.buf = try allocator.alloc(f32, row_len);
+            self.sums[0] = try allocator.alloc(f32, row_len);
+            self.sums[1] = try allocator.alloc(f32, row_len);
+            @memset(self.sums[0], 0.0);
+            @memset(self.sums[1], 0.0);
+            return self;
+        }
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            allocator.free(self.totals);
+            if (self.x) |*table| table.deinit(allocator);
+            if (self.y) |*table| table.deinit(allocator);
+            allocator.free(self.buf);
+            allocator.free(self.sums[0]);
+            allocator.free(self.sums[1]);
+        }
+
+        /// Takes the next `rows.len / (src_width * channels)` source rows.
+        pub fn feed(self: *Self, rows: []const T) void {
+            const src_row_len = self.src_width * self.channels;
+            var offset: usize = 0;
+            while (offset + src_row_len <= rows.len) : (offset += src_row_len) {
+                self.feedRow(rows[offset..][0..src_row_len]);
+                self.next_row += 1;
+            }
+        }
+
+        fn feedRow(self: *Self, row: []const T) void {
+            const sy = self.next_row;
+            const row_len = self.dst_width * self.channels;
+            if (self.block) |block| {
+                const bx, const by = block;
+                const dy = sy / by;
+                if (dy >= self.dst_height) return;
+                for (0..self.dst_width) |dx| {
+                    for (0..self.channels) |channel| {
+                        var total: u64 = 0;
+                        for (0..bx) |i| total += row[(dx * bx + i) * self.channels + channel];
+                        self.totals[dx * self.channels + channel] += total;
+                    }
+                }
+                if (sy % by != by - 1) return;
+                const out = self.dst[dy * row_len ..][0..row_len];
+                if (bx == 2 and by == 2) {
+                    for (out, self.totals) |*value, total| value.* = @intCast((total + 2) >> 2);
+                } else {
+                    const area_scale: f32 = 1.0 / @as(f32, @floatFromInt(bx * by));
+                    for (out, self.totals) |*value, total| value.* = saturateRound(T, @as(f32, @floatFromInt(total)) * area_scale);
+                }
+                @memset(self.totals, 0);
+                return;
+            }
+            const x = self.x.?;
+            const y = self.y.?;
+            acrossRow(T, x, self.channels, row, self.buf);
+            // The output rows this source row falls in: consecutive, at most
+            // two, each summing its rows in order as resizeArea does.
+            var dy = self.firstOutputRow(sy);
+            var slot: usize = 0;
+            while (dy < self.dst_height and slot < 2) : (dy += 1) {
+                const source_rows, const betas = y.entries(dy);
+                if (source_rows.len == 0 or source_rows[0] > sy) break;
+                const position = sy - source_rows[0];
+                if (position >= source_rows.len) continue;
+                const sum = self.sums[dy % 2];
+                const beta = betas[position];
+                if (position == 0) {
+                    for (sum, self.buf) |*total, value| total.* = beta * value;
+                } else {
+                    for (sum, self.buf) |*total, value| total.* += beta * value;
+                }
+                if (position == source_rows.len - 1) {
+                    const out = self.dst[dy * row_len ..][0..row_len];
+                    for (out, sum) |*value, total| value.* = saturateRound(T, total);
+                }
+                slot += 1;
+            }
+        }
+
+        /// The first output row whose source rows reach `sy`.
+        fn firstOutputRow(self: *const Self, sy: usize) usize {
+            const scale = @as(f64, @floatFromInt(self.src_height)) / @as(f64, @floatFromInt(self.dst_height));
+            var dy: usize = @intFromFloat(@max(0.0, @floor(@as(f64, @floatFromInt(sy)) / scale) - 1.0));
+            const y = self.y.?;
+            while (dy < self.dst_height) : (dy += 1) {
+                const source_rows, _ = y.entries(dy);
+                if (source_rows.len != 0 and source_rows[source_rows.len - 1] >= sy) return dy;
+            }
+            return self.dst_height;
         }
     };
 }
@@ -422,5 +594,35 @@ test "area weights cover each output cell once" {
         var total: f64 = 0.0;
         for (alphas) |alpha| total += alpha;
         try std.testing.expectApproxEqAbs(@as(f64, 1.0), total, 1e-6);
+    }
+}
+
+test "streamed area resize matches the whole-image resize bit for bit" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(7);
+    // Fractional on both axes, on one, and whole (2x2 and 3x4 blocks).
+    for ([_][4]usize{ .{ 53, 97, 19, 31 }, .{ 53, 97, 53, 40 }, .{ 53, 97, 17, 24 }, .{ 54, 96, 27, 48 }, .{ 54, 96, 18, 24 } }) |case| {
+        const src_w = case[0];
+        const src_h = case[1];
+        const size = case[2..4];
+        const src = try allocator.alloc(u16, src_w * src_h * 3);
+        defer allocator.free(src);
+        for (src) |*value| value.* = prng.random().int(u16);
+        const expected = try allocator.alloc(u16, size[0] * size[1] * 3);
+        defer allocator.free(expected);
+        try resizeArea(u16, allocator, src, src_w, src_h, 3, expected, size[0], size[1]);
+        const streamed = try allocator.alloc(u16, size[0] * size[1] * 3);
+        defer allocator.free(streamed);
+        var stream = try AreaStream(u16).init(allocator, src_w, src_h, 3, streamed, size[0], size[1]);
+        defer stream.deinit(allocator);
+        // Bands of uneven size, as a reader at the page's end gives.
+        var row: usize = 0;
+        var band: usize = 1;
+        while (row < src_h) : (band = band % 7 + 1) {
+            const rows = @min(band, src_h - row);
+            stream.feed(src[row * src_w * 3 ..][0 .. rows * src_w * 3]);
+            row += rows;
+        }
+        try std.testing.expectEqualSlices(u16, expected, streamed);
     }
 }

@@ -38,6 +38,7 @@ pub const standard = Look{
         .{ .key = .render_percentile_lo, .value = 0.5 },
         .{ .key = .render_percentile_hi, .value = 99.5 },
         .{ .key = .exposure_compensation, .value = 0.0 },
+        .{ .key = .auto_exposure, .value = 1.0 },
         .{ .key = .render_highlight_target, .value = 0.0 },
         .{ .key = .auto_white_balance, .value = 1.0 },
         .{ .key = .neutral_white_balance, .value = 1.0 },
@@ -107,6 +108,79 @@ pub const vivid = Look{
 };
 
 pub const all = [_]Look{ pastel, vivid, standard };
+
+/// A digital positive as it is: no automatic exposure or white balance,
+/// the display curve it was decoded at, no colour contrast. Positives
+/// start from it; every setting then moves away from the file.
+pub const as_shot = Look{
+    .name = "As Shot",
+    .description = "The image as it is: no automatic exposure or white balance, and its own contrast and colour. Every setting moves away from it",
+    .settings = &.{
+        .{ .key = .render_contrast, .value = @import("render.zig").positive_contrast },
+        .{ .key = .dye_crosstalk, .value = 0.0 },
+        .{ .key = .auto_exposure, .value = 0.0 },
+        .{ .key = .auto_white_balance, .value = 0.0 },
+        .{ .key = .neutral_white_balance, .value = 0.0 },
+    },
+};
+
+/// A camera raw as shot: the camera's exposure and white balance, through
+/// Standard's display curve (a raw is scene light, so it needs one), with
+/// nothing measured from the picture.
+pub const as_shot_raw = Look{
+    .name = "As Shot",
+    .description = "The raw as the camera exposed it, in the camera's white balance, through the standard display curve: no automatic exposure or white balance. Every setting moves away from it",
+    .settings = &.{
+        .{ .key = .dye_crosstalk, .value = 0.0 },
+        .{ .key = .auto_exposure, .value = 0.0 },
+        .{ .key = .auto_white_balance, .value = 0.0 },
+        .{ .key = .neutral_white_balance, .value = 0.0 },
+    },
+};
+
+/// The look a positive starts from: a raw's (scene-linear) or a finished
+/// image's.
+pub fn asShot(scene_linear: bool) Look {
+    return if (scene_linear) as_shot_raw else as_shot;
+}
+
+/// A look as positives take it: crosstalk, which on a positive has no dyes
+/// to separate and only pushes colours apart, left at 0 for the person to
+/// raise. White balance stays the look's own (film-style, automatic).
+fn forPositives(comptime look: Look) Look {
+    const settings = comptime blk: {
+        var out: [look.settings.len + 1]Setting = undefined;
+        var n: usize = 0;
+        for (look.settings) |setting| {
+            if (setting.key == .dye_crosstalk) continue;
+            out[n] = setting;
+            n += 1;
+        }
+        out[n] = .{ .key = .dye_crosstalk, .value = 0.0 };
+        n += 1;
+        const kept = out[0..n].*;
+        break :blk kept;
+    };
+    return .{ .name = look.name, .description = look.description, .settings = &settings };
+}
+
+const pastel_positive = forPositives(pastel);
+const vivid_positive = forPositives(vivid);
+
+/// The presets offered for positives.
+pub fn positivePresets(scene_linear: bool) [3]Look {
+    return .{ asShot(scene_linear), pastel_positive, vivid_positive };
+}
+
+test "positives take the presets without crosstalk, with their own white balance" {
+    for (positivePresets(true)[1..]) |look| {
+        const adjustments = look.adjustments();
+        try std.testing.expectEqual(@as(?f64, 0.0), adjustments.get(.dye_crosstalk));
+        try std.testing.expect(adjustments.get(.auto_white_balance).? > 0.9);
+    }
+    try std.testing.expectEqual(@as(?f64, 2.0), vivid_positive.adjustments().get(.render_contrast));
+    try std.testing.expectEqual(@as(?f64, 0.0), as_shot_raw.adjustments().get(.auto_white_balance));
+}
 
 test "a look sets every setting, the ones it does not name to Standard's, whatever the defaults" {
     const adjustments = vivid.adjustments();

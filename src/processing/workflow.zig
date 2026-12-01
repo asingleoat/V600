@@ -1,10 +1,12 @@
 const std = @import("std");
 
 const chroma = @import("chroma.zig");
+const codecs = @import("../codecs.zig");
 const config = @import("config.zig");
 const export_pipeline = @import("export.zig");
 const film_stocks = @import("film_stocks.zig");
 const frame_adjust = @import("frame_adjust.zig");
+const looks = @import("looks.zig");
 const frames = @import("frames.zig");
 const inversion = @import("inversion.zig");
 const ir_processing = @import("ir.zig");
@@ -211,9 +213,14 @@ pub const ExportWorkflowOptions = struct {
     /// Each frame's own render settings over `config_overrides`, by index
     /// into `rects`; frames past its end take the config's.
     frame_adjustments: []const frame_adjust.Adjustments = &.{},
+    /// The roll's or folder's look, between the config's and each frame's.
+    folder_look: ?frame_adjust.Adjustments = null,
     /// The image's frames before `rects[0]`, so frames exported on their own
     /// keep their numbers in file names, seeds, and warnings.
     frame_number_offset: usize = 0,
+    /// Write each frame over its earlier export (a frame exported again on
+    /// its own) instead of beside it under a new name.
+    replace_existing: bool = false,
     align_ir: bool = true,
     invert_request: webgpu.Request = .{},
     parallel_frames: bool = true,
@@ -310,6 +317,24 @@ pub fn loadQuickPreview(
     return quickPreviewFromLoadedRgbPage(allocator, loaded, preview_size);
 }
 
+/// A digital positive's quick preview, in any format `codecs` reads:
+/// decoded smaller where the format allows (a raw at half size, a JPEG by
+/// DCT scaling) when that still covers `preview_size`.
+pub fn loadPositivePreview(allocator: std.mem.Allocator, path: []const u8, preview_size: i64) !QuickPreview {
+    const long_side: ?usize = if (preview_size > 0) @intCast(preview_size) else null;
+    const image = try codecs.decode(allocator, path, .{ .long_side = long_side });
+    defer image.deinit(allocator);
+    var preview = try generateQuickPreview(allocator, .{
+        .width = @intCast(image.width),
+        .height = @intCast(image.height),
+        .samples_per_pixel = 3,
+        .bits_per_sample = 16,
+        .data = std.mem.sliceAsBytes(image.pixels),
+    }, preview_size);
+    preview.info.dpi = image.dpi;
+    return preview;
+}
+
 pub fn quickPreviewFromLoadedRgbPage(
     allocator: std.mem.Allocator,
     loaded: tiff.RgbPageWithMetadata,
@@ -321,6 +346,69 @@ pub fn quickPreviewFromLoadedRgbPage(
     result.info.ir_samples_per_pixel = if (loaded.ir) |ir| ir.samples_per_pixel else null;
     result.info.ir_bits_per_sample = if (loaded.ir) |ir| ir.bits_per_sample else null;
     return result;
+}
+
+/// The quick preview of the scan at `path`, the same as loading its RGB
+/// page and calling `quickPreviewFromLoadedRgbPage`, read a band of rows at
+/// a time so a scan of gigabytes never sits in memory whole.
+pub fn streamQuickPreview(allocator: std.mem.Allocator, path: []const u8, preview_size: i64) !QuickPreview {
+    var reader = try tiff.RgbRowReader.open(allocator, path);
+    defer reader.close(allocator);
+    const info = reader.info;
+    if (info.samples_per_pixel != 1 and info.samples_per_pixel != 3) return error.UnsupportedPreviewSource;
+    if (info.bits_per_sample != 8 and info.bits_per_sample != 16) return error.UnsupportedPreviewSource;
+    const geometry = quickPreviewGeometry(info.width, info.height, preview_size);
+    const channels: usize = info.samples_per_pixel;
+    const pixel_count = geometry.width * geometry.height;
+    const small = try allocator.alloc(u16, pixel_count * channels);
+    defer allocator.free(small);
+    // About 32 MB of rows a band.
+    const band_rows = @max(1, (32 << 20) / reader.scanline_size);
+    const band = try allocator.alignedAlloc(u8, .of(u16), band_rows * reader.scanline_size);
+    defer allocator.free(band);
+    if (info.bits_per_sample == 16) {
+        var stream = try quick_preview.AreaStream(u16).init(allocator, info.width, info.height, channels, small, geometry.width, geometry.height);
+        defer stream.deinit(allocator);
+        while (true) {
+            const rows = try reader.read(band);
+            if (rows == 0) break;
+            stream.feed(std.mem.bytesAsSlice(u16, band[0 .. rows * reader.scanline_size]));
+        }
+    } else {
+        const small8 = try allocator.alloc(u8, pixel_count * channels);
+        defer allocator.free(small8);
+        var stream = try quick_preview.AreaStream(u8).init(allocator, info.width, info.height, channels, small8, geometry.width, geometry.height);
+        defer stream.deinit(allocator);
+        while (true) {
+            const rows = try reader.read(band);
+            if (rows == 0) break;
+            stream.feed(band[0 .. rows * reader.scanline_size]);
+        }
+        quick_preview.spread8(small8, small);
+    }
+    const preview_raw = try allocator.alloc(u16, pixel_count * 3);
+    errdefer allocator.free(preview_raw);
+    const preview_rgb8 = try allocator.alloc(u8, pixel_count * 3);
+    errdefer allocator.free(preview_rgb8);
+    try quick_preview.finish(allocator, small, channels, geometry.width, geometry.height, preview_raw, preview_rgb8, null);
+    return .{
+        .info = .{
+            .width = info.width,
+            .height = info.height,
+            .has_ir = if (reader.ir) |ir| ir.samples_per_pixel == 1 else false,
+            .is_grayscale = info.samples_per_pixel == 1,
+            .dpi = reader.dpi,
+            .preview_scale = geometry.scale,
+            .rgb_samples_per_pixel = info.samples_per_pixel,
+            .rgb_bits_per_sample = info.bits_per_sample,
+            .ir_samples_per_pixel = if (reader.ir) |ir| ir.samples_per_pixel else null,
+            .ir_bits_per_sample = if (reader.ir) |ir| ir.bits_per_sample else null,
+        },
+        .preview_width = geometry.width,
+        .preview_height = geometry.height,
+        .preview_raw = preview_raw,
+        .preview_rgb8 = preview_rgb8,
+    };
 }
 
 pub fn loadQuickPreviewBreakdown(
@@ -677,6 +765,21 @@ pub fn computeRebateDminFromTiff(
     return computeRebateDminFromTiffImage(allocator, rows, shifted);
 }
 
+/// Dmin from the rebate `rect` (full-resolution pixels) of the scan at
+/// `path`, reading only the rows under it.
+pub fn rebateDminFromRows(allocator: std.mem.Allocator, path: []const u8, rect: frames.RebateOriginRect) ![3]f64 {
+    // The angle is in radians.
+    const reach = (@abs(rect.w * @sin(rect.angle)) + @abs(rect.h * @cos(rect.angle))) / 2.0 + 2.0;
+    const cy = rect.y + rect.h / 2.0;
+    const first: u32 = @intFromFloat(@max(0.0, @floor(cy - reach)));
+    const last: u32 = @intFromFloat(@max(0.0, @ceil(cy + reach)));
+    const rows = try tiff.loadRgbPageRows(allocator, path, first, last - first + 1);
+    defer rows.deinit(allocator);
+    var shifted = rect;
+    shifted.y -= @floatFromInt(first);
+    return computeRebateDminFromTiffImage(allocator, rows, shifted);
+}
+
 pub fn computeRebateDminFromTiffImage(
     allocator: std.mem.Allocator,
     image: tiff.Image,
@@ -846,8 +949,8 @@ pub fn processExportFromTiff(
         jobs[jobs_len] = .{
             .frame_index = frame_index,
             .rect = rect,
-            .paths = try outputPathsForFrame(allocator, io, options.output_dir, basename, frame_index, options.outputs, print_spec),
-            .render_options = frameRenderOptions(current_dpi, options.config_overrides, options.frame_adjustments, index),
+            .paths = try outputPathsForFrame(allocator, io, options.output_dir, basename, frame_index, options.outputs, print_spec, options.replace_existing),
+            .render_options = layeredRenderOptions(current_dpi, options.config_overrides, options.folder_look, options.frame_adjustments, index, null),
         };
         jobs_len += 1;
     }
@@ -1160,8 +1263,8 @@ fn processExportDirectRgbCropFromLoadedPage(
         jobs[jobs_len] = .{
             .frame_index = frame_index,
             .rect = rect,
-            .paths = try outputPathsForFrame(allocator, io, options.output_dir, basename, frame_index, options.outputs, print_spec),
-            .render_options = frameRenderOptions(current_dpi, options.config_overrides, options.frame_adjustments, index),
+            .paths = try outputPathsForFrame(allocator, io, options.output_dir, basename, frame_index, options.outputs, print_spec, options.replace_existing),
+            .render_options = layeredRenderOptions(current_dpi, options.config_overrides, options.folder_look, options.frame_adjustments, index, null),
         };
         jobs_len += 1;
     }
@@ -1527,14 +1630,68 @@ pub fn frameRenderOptions(current_dpi: ?u32, config_overrides: []const config.Ov
 /// frameRenderOptions with colour contrast forced on or off (the CLI's
 /// --color-contrast), else as the settings say.
 pub fn frameRenderOptionsWith(current_dpi: ?u32, config_overrides: []const config.Override, adjustments: []const frame_adjust.Adjustments, index: usize, color_contrast: ?bool) render.RenderToDisplayOptions {
-    var default_look = renderOptionsForConfig(current_dpi, config_overrides);
-    if (color_contrast) |on| default_look.chroma = chromaSettingsForConfig(current_dpi, config_overrides, on);
-    if (index >= adjustments.len) return default_look;
-    var merged: [frame_adjust.max_overrides]config.Override = undefined;
-    const frame_overrides = adjustments[index].overrides(config_overrides, &merged);
-    var own = renderOptionsForConfig(current_dpi, frame_overrides);
-    if (color_contrast) |on| own.chroma = chromaSettingsForConfig(current_dpi, frame_overrides, on);
-    return mixLook(default_look, own, adjustments[index].mix());
+    return layeredRenderOptions(current_dpi, config_overrides, null, adjustments, index, color_contrast);
+}
+
+/// The render settings for frame `index` in layers: the config's, then
+/// the roll's or folder's look over them at its strength, then the frame's
+/// own over that at its strength. A frame's own settings sit on the
+/// folder's look as it is mixed, so a frame that only changes exposure
+/// keeps the folder's look at the folder's strength.
+pub fn layeredRenderOptions(
+    current_dpi: ?u32,
+    config_overrides: []const config.Override,
+    folder: ?frame_adjust.Adjustments,
+    adjustments: []const frame_adjust.Adjustments,
+    index: usize,
+    color_contrast: ?bool,
+) render.RenderToDisplayOptions {
+    const folder_look: ?frame_adjust.Adjustments = if (folder) |look| (if (look.isEmpty()) null else look) else null;
+    const frame: ?frame_adjust.Adjustments = if (index < adjustments.len and !adjustments[index].isEmpty()) adjustments[index] else null;
+    var folder_merged: [frame_adjust.max_overrides]config.Override = undefined;
+    const folder_overrides = if (folder_look) |*look| look.overrides(config_overrides, &folder_merged) else config_overrides;
+    const base = layerOptions(current_dpi, config_overrides, folder_overrides, folder_look, color_contrast);
+    const own_look = frame orelse return base;
+    var over_config: [frame_adjust.max_overrides]config.Override = undefined;
+    var over_folder: [frame_adjust.max_overrides]config.Override = undefined;
+    const own = layerOptions(
+        current_dpi,
+        own_look.overrides(config_overrides, &over_config),
+        own_look.overrides(folder_overrides, &over_folder),
+        folder_look,
+        color_contrast,
+    );
+    return mixLook(base, own, own_look.mix());
+}
+
+/// A digital positive's render settings: the As Shot look in place of
+/// processing.toml's look (its other settings, such as the render's
+/// primaries, still apply), the folder's look over it, the image's own
+/// over that.
+pub fn positiveRenderOptions(
+    current_dpi: ?u32,
+    config_overrides: []const config.Override,
+    folder: ?frame_adjust.Adjustments,
+    adjustments: []const frame_adjust.Adjustments,
+    index: usize,
+    scene_linear: bool,
+) render.RenderToDisplayOptions {
+    var base: [frame_adjust.max_overrides]config.Override = undefined;
+    const as_shot = looks.asShot(scene_linear).adjustments();
+    var options = layeredRenderOptions(current_dpi, as_shot.overrides(config_overrides, &base), folder, adjustments, index, null);
+    options.input = .positive;
+    return options;
+}
+
+/// `under` mixed toward `over` at the folder look's strength (all of
+/// `under` without a folder look).
+fn layerOptions(current_dpi: ?u32, under: []const config.Override, over: []const config.Override, folder_look: ?frame_adjust.Adjustments, color_contrast: ?bool) render.RenderToDisplayOptions {
+    var under_look = renderOptionsForConfig(current_dpi, under);
+    if (color_contrast) |on| under_look.chroma = chromaSettingsForConfig(current_dpi, under, on);
+    const look = folder_look orelse return under_look;
+    var over_look = renderOptionsForConfig(current_dpi, over);
+    if (color_contrast) |on| over_look.chroma = chromaSettingsForConfig(current_dpi, over, on);
+    return mixLook(under_look, over_look, look.mix());
 }
 
 /// A frame's own look at strength `mix`: 0 renders the default look, 1 its
@@ -1552,7 +1709,7 @@ pub fn mixLook(default_look: render.RenderToDisplayOptions, own: render.RenderTo
     };
     const l = Lerp{ .t = mix };
     var out = own;
-    inline for (.{ "contrast", "percentile_lo", "percentile_hi", "exposure_compensation", "neutral_white_balance", "color_temp", "color_tint", "auto_white_balance", "film_gamma", "film_toe", "dye_crosstalk" }) |name| {
+    inline for (.{ "contrast", "percentile_lo", "percentile_hi", "exposure_compensation", "auto_exposure", "neutral_white_balance", "color_temp", "color_tint", "auto_white_balance", "film_gamma", "film_toe", "dye_crosstalk" }) |name| {
         @field(out, name) = l.of(@field(default_look, name), @field(own, name));
     }
     if (default_look.highlight_target > 0.0 and own.highlight_target > 0.0) {
@@ -2575,12 +2732,19 @@ fn outputPathsForFrame(
     frame_index: usize,
     outputs: export_pipeline.OutputSelection,
     print_spec: ?print.Spec,
+    replace_existing: bool,
 ) !OwnedOutputPaths {
     var result = OwnedOutputPaths{ .paths = .{ .print = print_spec } };
     errdefer result.deinit(allocator);
-    if (outputs.ir_neg) result.paths.ir_neg = try export_pipeline.uniqueFrameOutputPath(allocator, io, output_dir, basename, frame_index, .ir_neg);
-    if (outputs.ir_inv) result.paths.ir_inv = try export_pipeline.uniqueFrameOutputPath(allocator, io, output_dir, basename, frame_index, .ir_inv);
-    if (outputs.inv_only) result.paths.inv_only = try export_pipeline.uniqueFrameOutputPath(allocator, io, output_dir, basename, frame_index, .inv_only);
+    const pathFor = struct {
+        fn get(a: std.mem.Allocator, i: std.Io, dir: []const u8, base: []const u8, index: usize, variant: export_pipeline.ExportVariant, replace: bool) ![]u8 {
+            if (replace) return export_pipeline.frameOutputPath(a, dir, base, index, variant);
+            return export_pipeline.uniqueFrameOutputPath(a, i, dir, base, index, variant);
+        }
+    }.get;
+    if (outputs.ir_neg) result.paths.ir_neg = try pathFor(allocator, io, output_dir, basename, frame_index, .ir_neg, replace_existing);
+    if (outputs.ir_inv) result.paths.ir_inv = try pathFor(allocator, io, output_dir, basename, frame_index, .ir_inv, replace_existing);
+    if (outputs.inv_only) result.paths.inv_only = try pathFor(allocator, io, output_dir, basename, frame_index, .inv_only, replace_existing);
     return result;
 }
 
@@ -2602,6 +2766,7 @@ pub fn renderOptionsForConfig(current_dpi: ?u32, overrides: []const config.Overr
         .color_temp = config.getParam("color_temp", current_dpi, overrides).?.asFloat(),
         .color_tint = config.getParam("color_tint", current_dpi, overrides).?.asFloat(),
         .auto_white_balance = config.getParam("auto_white_balance", current_dpi, overrides).?.asFloat(),
+        .auto_exposure = config.getParam("auto_exposure", current_dpi, overrides).?.asFloat(),
         .neutral_white_balance = config.getParam("neutral_white_balance", current_dpi, overrides).?.asFloat(),
         .film_gamma = config.getParam("film_gamma", current_dpi, overrides).?.asFloat(),
         .film_toe = config.getParam("film_toe", current_dpi, overrides).?.asFloat(),
@@ -2678,6 +2843,64 @@ pub fn irDpi(rgb_dpi: ?u32, ir_scale: f64) ?u32 {
     return @intFromFloat(@round(@as(f64, @floatFromInt(dpi)) * ir_scale));
 }
 
+
+test "a streamed quick preview is the loaded one" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/scan.tiff", .{tmp.sub_path[0..]});
+    defer allocator.free(path);
+    const width = 301;
+    const height = 977;
+    const rgb = try allocator.alloc(u16, width * height * 3);
+    defer allocator.free(rgb);
+    var prng = std.Random.DefaultPrng.init(11);
+    for (rgb, 0..) |*value, i| value.* = @intCast((i * 37 % 50000) + prng.random().uintLessThan(u16, 8000));
+    const ir = try allocator.alloc(u8, (width / 2) * (height / 2));
+    defer allocator.free(ir);
+    @memset(ir, 200);
+    // A rising gamma LUT, which both loaders must invert.
+    var lut: [tiff.scanner_lut_len]u8 = undefined;
+    for (0..3) |channel| for (0..256) |k| {
+        lut[channel * 256 + k] = @intFromFloat(@round(255.0 * std.math.pow(f64, @as(f64, @floatFromInt(k)) / 255.0, 0.6)));
+    };
+    try tiff.writeScanPages(allocator, path, &.{
+        .{ .image = .{ .width = width, .height = height, .samples_per_pixel = 3, .bits_per_sample = 16, .data = std.mem.sliceAsBytes(rgb) }, .metadata = .{ .dpi = 800, .gamma_lut = &lut } },
+        .{ .image = .{ .width = 2, .height = 2, .samples_per_pixel = 3, .bits_per_sample = 8, .data = &([_]u8{0} ** 12) } },
+        .{ .image = .{ .width = width / 2, .height = height / 2, .samples_per_pixel = 1, .bits_per_sample = 8, .data = ir } },
+    });
+    for ([_]i64{ 256, 300, 977 }) |preview_size| {
+        const loaded = try tiff.loadRgbPageWithMetadata(allocator, path);
+        defer loaded.deinit(allocator);
+        const expected = try quickPreviewFromLoadedRgbPage(allocator, loaded, preview_size);
+        defer expected.deinit(allocator);
+        const streamed = try streamQuickPreview(allocator, path, preview_size);
+        defer streamed.deinit(allocator);
+        try std.testing.expectEqualDeep(expected.info, streamed.info);
+        try std.testing.expectEqualSlices(u16, expected.preview_raw, streamed.preview_raw);
+        try std.testing.expectEqualSlices(u8, expected.preview_rgb8, streamed.preview_rgb8);
+    }
+}
+
+test "Dmin from the rebate's rows is Dmin from the whole page" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/scan.tiff", .{tmp.sub_path[0..]});
+    defer allocator.free(path);
+    const width = 120;
+    const height = 400;
+    const rgb = try allocator.alloc(u16, width * height * 3);
+    defer allocator.free(rgb);
+    for (rgb, 0..) |*value, i| value.* = @intCast(20000 + (i * 7919) % 30000);
+    try tiff.writeScanPages(allocator, path, &.{.{ .image = .{ .width = width, .height = height, .samples_per_pixel = 3, .bits_per_sample = 16, .data = std.mem.sliceAsBytes(rgb) } }});
+    const rect = frames.RebateOriginRect{ .x = 30.0, .y = 210.0, .w = 50.0, .h = 12.0, .angle = 0.05 };
+    const page = try tiff.loadRgbPage(allocator, path);
+    defer page.deinit(allocator);
+    const expected = try computeRebateDminFromTiffImage(allocator, page, rect);
+    const actual = try rebateDminFromRows(allocator, path, rect);
+    for (expected, actual) |e, a| try std.testing.expectApproxEqAbs(e, a, 1e-12);
+}
 
 test "IR clean options size the mask by the IR's dpi and the inpaint by the RGB's" {
     // 6400 dpi RGB with its 3200 dpi IR pass (5031 of 10063 columns).
@@ -3347,9 +3570,91 @@ test "a look at part strength goes part way, and switched modes fade in what the
 
     // A frame's strength reaches its render options; the rest of its
     // settings still win over the config's.
-    var looks = [_]frame_adjust.Adjustments{.{}};
-    looks[0].set(.render_contrast, 2.6);
-    looks[0].set(.look_mix, 0.25);
-    const options = frameRenderOptions(null, &.{}, &looks, 0);
+    var frame_looks = [_]frame_adjust.Adjustments{.{}};
+    frame_looks[0].set(.render_contrast, 2.6);
+    frame_looks[0].set(.look_mix, 0.25);
+    const options = frameRenderOptions(null, &.{}, &frame_looks, 0);
     try std.testing.expectApproxEqAbs(@as(f64, 1.02 + 0.25 * (2.6 - 1.02)), options.contrast, 1e-12);
+}
+
+test "a folder look sits between the config and a frame's own, each at its strength" {
+    var folder = frame_adjust.Adjustments{};
+    folder.set(.render_contrast, 2.0);
+    folder.set(.look_mix, 0.5);
+    const config_contrast = renderOptionsForConfig(null, &.{}).contrast;
+    const half_way = config_contrast + 0.5 * (2.0 - config_contrast);
+    // No frame look: the folder's at half strength.
+    const plain = layeredRenderOptions(null, &.{}, folder, &.{}, 0, null);
+    try std.testing.expectApproxEqAbs(half_way, plain.contrast, 1e-12);
+    // A frame that only moves exposure keeps the folder's contrast as mixed.
+    var frames_looks = [_]frame_adjust.Adjustments{.{}};
+    frames_looks[0].set(.exposure_compensation, 1.0);
+    const exposed = layeredRenderOptions(null, &.{}, folder, &frames_looks, 0, null);
+    try std.testing.expectApproxEqAbs(half_way, exposed.contrast, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), exposed.exposure_compensation, 1e-12);
+    // A frame's own contrast wins, and at half its strength goes half way
+    // from the folder's.
+    frames_looks[0].set(.render_contrast, 3.0);
+    frames_looks[0].set(.look_mix, 0.5);
+    const own = layeredRenderOptions(null, &.{}, folder, &frames_looks, 0, null);
+    try std.testing.expectApproxEqAbs(half_way + 0.5 * (3.0 - half_way), own.contrast, 1e-12);
+    // Without a folder look, as before.
+    try std.testing.expect(std.meta.eql(frameRenderOptions(null, &.{}, &frames_looks, 0), layeredRenderOptions(null, &.{}, null, &frames_looks, 0, null)));
+}
+
+test "a frame exported on its own replaces its earlier export; others go beside it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    const first = try export_pipeline.frameOutputPath(allocator, dir, "roll", 2, .inv_only);
+    defer allocator.free(first);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = first, .data = "earlier export" });
+
+    var replaced = try outputPathsForFrame(allocator, io, dir, "roll", 2, .{ .ir_inv = false, .inv_only = true }, null, true);
+    defer replaced.deinit(allocator);
+    try std.testing.expectEqualStrings(first, replaced.paths.inv_only.?);
+    var beside = try outputPathsForFrame(allocator, io, dir, "roll", 2, .{ .ir_inv = false, .inv_only = true }, null, false);
+    defer beside.deinit(allocator);
+    try std.testing.expect(!std.mem.eql(u8, first, beside.paths.inv_only.?));
+}
+
+test "a frame's colour contrast switch turns the render's colour contrast on and off" {
+    var on = frame_adjust.Adjustments{};
+    on.set(.color_contrast, 1.0);
+    var off = frame_adjust.Adjustments{};
+    off.set(.color_contrast, 0.0);
+    // A scan's frame over the defaults (Pastel's, colour contrast on).
+    try std.testing.expect(layeredRenderOptions(null, &.{}, null, &.{off}, 0, null).chroma == null);
+    try std.testing.expect(layeredRenderOptions(null, &.{}, null, &.{on}, 0, null).chroma != null);
+    // A positive over As Shot (colour contrast off), finished or raw.
+    for ([_]bool{ false, true }) |scene_linear| {
+        try std.testing.expect(positiveRenderOptions(null, &.{}, null, &.{}, 0, scene_linear).chroma == null);
+        try std.testing.expect(positiveRenderOptions(null, &.{}, null, &.{on}, 0, scene_linear).chroma != null);
+        try std.testing.expect(positiveRenderOptions(null, &.{}, null, &.{off}, 0, scene_linear).chroma == null);
+    }
+}
+
+test "a preset on a positive is undone by setting its visible controls back" {
+    // Every setting but the film curve's (a positive skips it) has a control
+    // in the Frame view: set each back to As Shot's and the render is As
+    // Shot's.
+    for ([_]bool{ false, true }) |scene_linear| {
+        const presets = looks.positivePresets(scene_linear);
+        const as_shot = positiveRenderOptions(null, &.{}, null, &.{}, 0, scene_linear);
+        const defaults = looks.asShot(scene_linear).adjustments();
+        for (presets[1..]) |look| {
+            var undone = look.adjustments();
+            for (std.enums.values(frame_adjust.Key)) |key| {
+                if (key == .film_gamma or key == .film_toe or key == .look_mix) continue;
+                undone.set(key, defaults.get(key));
+            }
+            var options = positiveRenderOptions(null, &.{}, null, &.{undone}, 0, scene_linear);
+            options.film_gamma = as_shot.film_gamma;
+            options.film_toe = as_shot.film_toe;
+            try std.testing.expect(std.meta.eql(as_shot, options));
+        }
+    }
 }

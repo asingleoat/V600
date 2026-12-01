@@ -20,9 +20,19 @@ const cursor = @import("cursor.zig");
 const roll_panel = @import("roll_panel.zig");
 const frame_view = @import("frame_view.zig");
 const print_panel_ui = @import("print_panel.zig");
+const top_bar = @import("top_bar.zig");
+const filmstrip_ui = @import("filmstrip.zig");
+const library_ui = @import("library.zig");
+const open_dialog = @import("open_dialog.zig");
+const PositiveExportWorker = cerealgrain.native_ui_positive_export_worker.Worker;
+
+/// Exports of digital positives, for the Frame view's export and print.
+var positive_exports: ?*PositiveExportWorker = null;
+
+/// The window's title, with the build it is: testers report it.
+const app_title = "CerealGrain " ++ cerealgrain.version;
 
 const layoutRow = chrome.layoutRow;
-const layoutRowStatic = chrome.layoutRowStatic;
 const layoutRowRatios = chrome.layoutRowRatios;
 const tooltip = chrome.tooltip;
 
@@ -68,20 +78,15 @@ const imagePointOutsideUiChrome = selection_geometry.imagePointOutsideUiChrome;
 
 const PreviewTextureCache = render_layer.PreviewTextureCache;
 const ProcessPreviewTextureCache = render_layer.ProcessPreviewTextureCache;
-const GalleryViewTransform = render_layer.GalleryViewTransform;
-const GalleryTextureCache = render_layer.GalleryTextureCache;
-const GalleryThumbnailCache = render_layer.GalleryThumbnailCache;
 const NuklearRenderer = render_layer.NuklearRenderer;
 const renderPreviewTexture = render_layer.renderPreviewTexture;
 const renderProcessTexture = render_layer.renderProcessTexture;
-const renderGalleryTexture = render_layer.renderGalleryTexture;
-const setGalleryUiError = render_layer.setGalleryUiError;
 
 const print_sizes = cerealgrain.processing.print.sizes;
 const print_resolutions = cerealgrain.processing.print.resolutions;
 const print_size_labels = blk: {
     var labels: [print_sizes.len + 1][*:0]const u8 = undefined;
-    labels[0] = "No print copy";
+    labels[0] = "Off";
     for (print_sizes, 1..) |size, index| labels[index] = size.label;
     break :blk labels;
 };
@@ -192,6 +197,9 @@ pub fn main(init: std.process.Init) !void {
     var roll_strip_smoke = false;
     var process_render_smoke = false;
     var frame_render_smoke = false;
+    var library_smoke = false;
+    var develop_smoke = false;
+    var positive_smoke = false;
     var frame_print_smoke = false;
     var print_click_step: usize = 0;
     var print_scroll_notches: usize = 0;
@@ -203,11 +211,6 @@ pub fn main(init: std.process.Init) !void {
     var process_selector_smoke = false;
     var process_confirm_smoke = false;
     var process_export_smoke = false;
-    var gallery_render_smoke = false;
-    var gallery_interaction_smoke = false;
-    var gallery_shortcut_smoke = false;
-    var gallery_confirm_smoke = false;
-    var gallery_delete_prompt_smoke = false;
     var scanner_connect_smoke = false;
     var preview_worker_output: []const u8 = "/tmp/cerealgrain-native-preview-worker-smoke.tiff";
     var scan_worker_output: []const u8 = "/tmp/cerealgrain-native-scan-worker-smoke.tiff";
@@ -218,6 +221,9 @@ pub fn main(init: std.process.Init) !void {
     var initial_window_size: ?SmokeWindowSize = null;
     var process_ui = ProcessUiState{};
     var scan_dir: []const u8 = "scans";
+    var initial_view: ?cerealgrain.native_ui.View = null;
+    // Digital positives to open at start: a file or a folder.
+    var open_path: ?[]const u8 = null;
     var output_dir: []const u8 = "frames";
     chrome.runtime_ui_config = ui_theme.Config.fromEnvironment(init.environ_map);
 
@@ -298,25 +304,6 @@ pub fn main(init: std.process.Init) !void {
             process_render_smoke = true;
             process_export_smoke = true;
             smoke = true;
-        } else if (std.mem.eql(u8, arg, "--gallery-render-smoke")) {
-            gallery_render_smoke = true;
-            smoke = true;
-        } else if (std.mem.eql(u8, arg, "--gallery-interaction-smoke")) {
-            gallery_render_smoke = true;
-            gallery_interaction_smoke = true;
-            smoke = true;
-        } else if (std.mem.eql(u8, arg, "--gallery-shortcut-smoke")) {
-            gallery_render_smoke = true;
-            gallery_shortcut_smoke = true;
-            smoke = true;
-        } else if (std.mem.eql(u8, arg, "--gallery-confirm-smoke")) {
-            gallery_render_smoke = true;
-            gallery_confirm_smoke = true;
-            smoke = true;
-        } else if (std.mem.eql(u8, arg, "--gallery-delete-prompt-smoke")) {
-            gallery_render_smoke = true;
-            gallery_delete_prompt_smoke = true;
-            smoke = true;
         } else if (std.mem.eql(u8, arg, "--ui-theme")) {
             const value = args.next() orelse return error.MissingUiTheme;
             chrome.runtime_ui_config.theme = ui_theme.ThemeName.parse(value) orelse return error.InvalidUiTheme;
@@ -336,6 +323,20 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--window-size")) {
             const value = args.next() orelse return error.MissingWindowSize;
             initial_window_size = try parseSmokeWindowSize(value);
+        } else if (std.mem.eql(u8, arg, "--positive-smoke")) {
+            positive_smoke = true;
+            smoke = true;
+        } else if (std.mem.eql(u8, arg, "--develop-smoke")) {
+            develop_smoke = true;
+            smoke = true;
+        } else if (std.mem.eql(u8, arg, "--library-smoke")) {
+            library_smoke = true;
+            smoke = true;
+        } else if (std.mem.eql(u8, arg, "--open")) {
+            open_path = args.next() orelse return error.MissingOpenPath;
+        } else if (std.mem.eql(u8, arg, "--view")) {
+            const value = args.next() orelse return error.MissingView;
+            initial_view = std.meta.stringToEnum(cerealgrain.native_ui.View, value) orelse return error.UnknownView;
         } else if (std.mem.eql(u8, arg, "--scan-dir")) {
             scan_dir = args.next() orelse return error.MissingScanDir;
         } else if (std.mem.eql(u8, arg, "--output-dir")) {
@@ -358,6 +359,24 @@ pub fn main(init: std.process.Init) !void {
         std.Io.Dir.cwd().deleteTree(init.io, export_smoke_root) catch {};
         output_dir = export_smoke_root;
     }
+    if (positive_smoke) {
+        try setupPositiveSmoke(init.io);
+        output_dir = positive_smoke_root ++ "/frames";
+        open_path = positive_smoke_root ++ "/photos";
+        initial_view = .frame;
+    }
+    if (develop_smoke) {
+        try setupDevelopSmoke(init.io);
+        scan_dir = develop_smoke_root ++ "/scans";
+        output_dir = develop_smoke_root ++ "/frames";
+        initial_view = .frame;
+    }
+    if (library_smoke) {
+        try setupLibrarySmoke(init.io);
+        scan_dir = library_smoke_root ++ "/scans";
+        output_dir = library_smoke_root ++ "/frames";
+        initial_view = .library;
+    }
     var model = cerealgrain.native_ui.State.init(scan_dir, output_dir, 0);
     defer model.deinit(std.heap.page_allocator);
     if (any_smoke) model.trash = cerealgrain.native_ui_trash.moveBeside;
@@ -367,9 +386,18 @@ pub fn main(init: std.process.Init) !void {
     const scanner_config_path = cerealgrain.native_ui.scannerConfigPath(&scanner_config_path_buffer, model.scanner.output_dir) catch cerealgrain.scanner.config.file_name;
     model.loadScannerConfig(std.heap.page_allocator, init.io, scanner_config_path) catch {};
     var processing_config_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    // Smokes that change settings save them to a scratch config.
+    // Smokes never read or write the owner's processing.toml: they start
+    // from the defaults in a scratch config of their own (auto-detect saves
+    // Dmin, and smokes run side by side).
+    var smoke_config_dir_buffer: [96]u8 = undefined;
+    const smoke_config_dir = std.fmt.bufPrint(&smoke_config_dir_buffer, ".zig-cache/tmp/cerealgrain-smoke-config-{d}", .{std.c.getpid()}) catch unreachable;
+    if (any_smoke) try std.Io.Dir.cwd().createDirPath(init.io, smoke_config_dir);
+    defer if (any_smoke) std.Io.Dir.cwd().deleteTree(init.io, smoke_config_dir) catch {};
+    var smoke_config_path_buffer: [128]u8 = undefined;
     const processing_config_path = if (roll_smoke or roll_strip_smoke or roll_name_input_smoke or roll_reframe_smoke or roll_close_smoke or frame_print_smoke)
         roll_smoke_root ++ "/" ++ cerealgrain.processing.config.config_file
+    else if (any_smoke)
+        std.fmt.bufPrint(&smoke_config_path_buffer, "{s}/{s}", .{ smoke_config_dir, cerealgrain.processing.config.config_file }) catch unreachable
     else
         cerealgrain.native_ui.processingConfigPath(&processing_config_path_buffer) catch cerealgrain.processing.config.config_file;
     model.loadProcessingConfig(std.heap.page_allocator, init.io, processing_config_path) catch {};
@@ -390,6 +418,8 @@ pub fn main(init: std.process.Init) !void {
     var inverted_preview_worker = InvertedPreviewWorker.init(std.heap.page_allocator);
     defer inverted_preview_worker.deinit();
     var rolls = roll_panel.RollPanel.init(init.io, &model, scanner_config_path, processing_config_path);
+    // Smokes run on the committed fixtures: nothing is saved beside them.
+    rolls.save_plain_framing = !smoke;
     defer rolls.deinit(&model);
     // Smoke runs never reopen a real roll or export its strips.
     // Only a real session reopens the current roll: opening it saves both
@@ -399,7 +429,7 @@ pub fn main(init: std.process.Init) !void {
     if (interactive) rolls.restore(&model);
     if (roll_smoke) try setupRollSmoke(&rolls, &model, init.io);
     if (roll_reframe_smoke) try runRollReframeSmoke(&rolls, &model, init.io);
-    if (roll_close_smoke) try runRollCloseSmoke(&rolls, &model, init.io);
+    if (roll_close_smoke) try runRollCloseSmoke(&rolls, &model, &process_export_worker, init.io);
     if (roll_strip_smoke) {
         if (!hardwareSmokeEnabled(init.environ_map)) {
             std.debug.print("native roll strip smoke skipped: set CEREALGRAIN_HARDWARE_SMOKE=1 to run\n", .{});
@@ -477,7 +507,7 @@ pub fn main(init: std.process.Init) !void {
         try runProcessDumpSmoke(&model, std.heap.page_allocator);
         return;
     }
-    const start_connect_worker = !preview_render_smoke and !process_render_smoke and !gallery_render_smoke;
+    const start_connect_worker = !preview_render_smoke and !process_render_smoke;
     if (start_connect_worker) {
         if (smoke) connect_worker.execute = cerealgrain.native_ui_connect_worker.fakeConnectDelayedSuccess;
         if (!(try connect_worker.start(&model))) return error.ScannerConnectWorkerDidNotStart;
@@ -508,7 +538,8 @@ pub fn main(init: std.process.Init) !void {
         if (frame_render_smoke) {
             model.process_selections[0] = .{ .x = 0.0, .y = 0.0, .w = 2.0, .h = 2.0, .rotation = 90 };
             model.process_selection_count = 1;
-            model.show(.frame);
+            // The print settings live in the Print view.
+            model.show(if (frame_print_smoke) .print else .frame);
         }
     }
     if (process_worker_smoke) {
@@ -521,9 +552,6 @@ pub fn main(init: std.process.Init) !void {
         if (!(try process_worker.startLoadIndex(&model, 0, processingPreviewSize(&process_ui)))) {
             return error.ProcessWorkerSmokeFailed;
         }
-    }
-    if (gallery_render_smoke) {
-        try seedSyntheticGallery(&model, init.io);
     }
 
     if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SdlInitFailed;
@@ -550,7 +578,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     const window = c.SDL_CreateWindow(
-        "CerealGrain " ++ cerealgrain.version,
+        app_title,
         initial_width,
         initial_height,
         c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY,
@@ -572,6 +600,27 @@ pub fn main(init: std.process.Init) !void {
     defer process_texture.deinit(std.heap.page_allocator);
     var frame_preview = frame_view.FramePreview.init(std.heap.page_allocator, screen.space);
     defer frame_preview.deinit();
+    // The frame in its pinned look, beside the Frame view's own.
+    var compare_preview = frame_view.FramePreview.init(std.heap.page_allocator, screen.space);
+    defer compare_preview.deinit();
+    var filmstrip = filmstrip_ui.Filmstrip.init(std.heap.page_allocator);
+    defer filmstrip.deinit();
+    var library_cache_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const library_cache = libraryCacheDir(&library_cache_buffer, init.environ_map, any_smoke);
+    var library = library_ui.Library.init(std.heap.page_allocator, init.io, library_cache);
+    defer library.deinit();
+    var positive_worker = PositiveExportWorker.init(std.heap.page_allocator, init.io);
+    defer positive_worker.deinit();
+    positive_exports = &positive_worker;
+    var positive_exports_seen: usize = 0;
+    // A frame or framing asked for from the Library, set once its scan loads.
+    var library_open: ?LibraryOpen = null;
+    var library_smoke_step: usize = 0;
+    var library_smoke_done = false;
+    var develop_smoke_step: usize = 0;
+    var develop_smoke_done = false;
+    var positive_smoke_step: usize = 0;
+    var positive_smoke_done = false;
     var print_panel = print_panel_ui.PrintPanel.init(std.heap.page_allocator, init.io);
     defer print_panel.deinit();
     var process_selection_interaction = ProcessSelectionInteraction{};
@@ -583,17 +632,6 @@ pub fn main(init: std.process.Init) !void {
     defer process_confirmation.deinit(std.heap.page_allocator);
     var process_selector_checked = false;
     var process_export_checked = false;
-    var gallery_texture = GalleryTextureCache{ .screen = screen.space };
-    defer gallery_texture.deinit(std.heap.page_allocator);
-    var gallery_thumbnails = GalleryThumbnailCache{};
-    defer gallery_thumbnails.deinit(std.heap.page_allocator);
-    var gallery_transform = GalleryViewTransform{};
-    defer gallery_transform.deinit(std.heap.page_allocator);
-    var gallery_confirmation = GalleryConfirmation{};
-    defer gallery_confirmation.deinit(std.heap.page_allocator);
-    if (gallery_delete_prompt_smoke) {
-        try requestGalleryConfirmation(&model, &gallery_confirmation, std.heap.page_allocator);
-    }
 
     var nuklear_renderer = NuklearRenderer.init(renderer);
     defer nuklear_renderer.deinit();
@@ -615,13 +653,23 @@ pub fn main(init: std.process.Init) !void {
     var process_interaction_checked = false;
     var process_worker_checked = false;
     var process_confirmation_checked = false;
-    var gallery_interactions_checked = false;
-    var gallery_shortcuts_checked = false;
-    var gallery_confirmation_checked = false;
-    var last_gallery_refresh_ms: u64 = 0;
     var window_title_eta: ?u64 = null;
     const smoke_started_ms = c.SDL_GetTicks();
     var smoke_resize_applied = false;
+    if (open_path) |path| {
+        model.openPositives(std.heap.page_allocator, init.io, &.{path}, output_dir) catch |err| setProcessUiError(&model, err);
+        if (initial_view == null) initial_view = .library;
+    }
+    if (initial_view) |view| {
+        model.show(view);
+        if (view.isProcessing()) ensureProcessImageLoaded(
+            &model,
+            &process_worker,
+            std.heap.page_allocator,
+            init.io,
+            @intCast(process_ui.preview_size),
+        ) catch |err| setProcessUiError(&model, err);
+    }
     while (running) {
         _ = connect_worker.poll(&model);
         var event: c.SDL_Event = undefined;
@@ -651,7 +699,6 @@ pub fn main(init: std.process.Init) !void {
                 event,
             );
             handleScanShortcutEvent(&scan_selection_interaction, &model, event, text_editing);
-            handleGalleryImageEvent(&gallery_transform, &model, event);
             handleProcessSelectionEvent(
                 &process_selection_interaction,
                 &process_transform,
@@ -663,15 +710,10 @@ pub fn main(init: std.process.Init) !void {
                 event,
             );
             handleProcessShortcutEvent(&process_selection_interaction, &model, event, text_editing);
-            handleGalleryShortcutEvent(
-                &model,
-                &gallery_transform,
-                &gallery_confirmation,
-                std.heap.page_allocator,
-                init.io,
-                event,
-                &last_gallery_refresh_ms,
-            ) catch |err| setGalleryUiError(&model, err);
+            top_bar.handleKey(&model, event, text_editing);
+            frame_view.handleKey(&model, event, text_editing);
+            library.handleEvent(&model, event, text_editing);
+            filmstrip.handleEvent(event);
             if (event.type == c.SDL_EVENT_QUIT) {
                 model.requestQuit();
             }
@@ -690,29 +732,45 @@ pub fn main(init: std.process.Init) !void {
         // status line saying so, instead of freezing the window in shutdown.
         if (model.quit_requested and rolls.stopForQuit(&model)) running = false;
 
+        var library_activity_buffer: [320]u8 = undefined;
+        const background = positive_worker.status(&library_activity_buffer) orelse library.activity(&library_activity_buffer);
+        top_bar.draw(&ctx, &model, &rolls, &process_export_worker, background);
+        if (model.active_view == .library) {
+            const entering = active_view_before != .library;
+            if (entering or library.syncDue(c.SDL_GetTicks())) {
+                _ = model.refreshProcessingImageList(std.heap.page_allocator, init.io) catch |err| setProcessUiError(&model, err);
+            }
+            library.sync(&model, &rolls, libraryDetectSettings(&process_ui, &model), c.SDL_GetTicks(), entering);
+            library.drawGrid(&ctx, &model);
+        }
+        if (!active_view_before.isProcessing() and model.active_view.isProcessing()) {
+            ensureProcessImageLoaded(
+                &model,
+                &process_worker,
+                std.heap.page_allocator,
+                init.io,
+                @intCast(process_ui.preview_size),
+            ) catch |err| setProcessUiError(&model, err);
+        }
         if (c.nk_begin(
             &ctx,
             model.activeTitleZ(),
             controlPanelRect(),
             controlPanelFlags(),
         ) != 0) {
-            drawNavigation(&ctx, &model);
-            if (active_view_before != .gallery and model.active_view == .gallery) {
-                _ = model.refreshGalleryFiles(std.heap.page_allocator, init.io) catch |err| {
-                    setGalleryUiError(&model, err);
-                };
-                last_gallery_refresh_ms = c.SDL_GetTicks();
-            }
-            if (!active_view_before.isProcessing() and model.active_view.isProcessing()) {
-                ensureProcessImageLoaded(
-                    &model,
-                    &process_worker,
-                    std.heap.page_allocator,
-                    init.io,
-                    @intCast(process_ui.preview_size),
-                ) catch |err| setProcessUiError(&model, err);
-            }
             switch (model.active_view) {
+                .library => library.drawPanel(&ctx, &model, &rolls, positive_worker.isBusy()),
+                .print => drawPrintView(
+                    &ctx,
+                    &model,
+                    std.heap.page_allocator,
+                    processing_config_path,
+                    &process_ui,
+                    &process_export_worker,
+                    &frame_preview,
+                    &print_panel,
+                    &rolls,
+                ),
                 .scan => drawScanView(&ctx, &model, init.io, &rolls, preview_worker.last_preview),
                 .frame => drawFrameView(
                     &ctx,
@@ -722,7 +780,6 @@ pub fn main(init: std.process.Init) !void {
                     processing_config_path,
                     &process_ui,
                     &process_export_worker,
-                    &frame_preview,
                     &print_panel,
                     &rolls,
                 ),
@@ -739,16 +796,6 @@ pub fn main(init: std.process.Init) !void {
                     &process_export_worker,
                     &process_transform,
                     &rolls,
-                ),
-                .gallery => drawGalleryView(
-                    &ctx,
-                    &model,
-                    renderer,
-                    &gallery_thumbnails,
-                    &gallery_confirmation,
-                    &gallery_transform,
-                    std.heap.page_allocator,
-                    init.io,
                 ),
             }
         }
@@ -808,12 +855,77 @@ pub fn main(init: std.process.Init) !void {
             model.syncFrameAdjustments(std.heap.page_allocator, init.io) catch |err| setProcessUiError(&model, err);
         }
         // The frames' looks save once a drag ends.
-        if (model.process_adjustments_dirty and c.SDL_GetMouseState(null, null) == 0) {
+        if (model.active_view == .frame) model.trackLookEdits(c.SDL_GetMouseState(null, null) != 0);
+        if (model.looksUnsaved() and c.SDL_GetMouseState(null, null) == 0) {
             model.saveFrameAdjustments(std.heap.page_allocator, init.io) catch |err| setProcessUiError(&model, err);
         }
-        if (model.active_view == .frame) {
-            print_panel.update(&model);
-            frame_preview.update(renderer, &model, softProof(&print_panel)) catch |err| setProcessUiError(&model, err);
+        if (model.active_view == .frame or model.active_view == .print) {
+            // Soft proofs belong to the Print view.
+            const proof = if (model.active_view == .print) softProof(&print_panel) else null;
+            if (model.active_view == .print) print_panel.update(&model);
+            frame_preview.update(renderer, &model, proof) catch |err| setProcessUiError(&model, err);
+            // A pin goes with its frame: another frame, or image, drops it.
+            if (model.pinned_look != null and model.pinnedLookShown() == null) model.pinned_look = null;
+            const compared = if (model.active_view == .frame) pinnedKey(&model) else null;
+            compare_preview.updateTo(renderer, &model, compared) catch |err| setProcessUiError(&model, err);
+        }
+        if (model.active_view != .frame) model.show_before = false;
+        filmstrip.update(renderer, &model, frame_preview.pending != null);
+        if (model.active_view == .library) library.update(renderer, &model, false);
+        if (library.takeRequest()) |request| switch (request) {
+            .open_files => open_dialog.showFiles(window),
+            .open_folder => open_dialog.showFolder(window),
+            .open_scans => {
+                model.openScans(std.heap.page_allocator, init.io);
+                library.last_sync_ms = 0;
+            },
+            .export_all => exportAllPositives(&model, &library, &positive_worker),
+            else => handleLibraryRequest(&model, &process_ui, &library_open, request, std.heap.page_allocator, init.io),
+        };
+        if (rolls.takeFramingRequest()) |strip| {
+            handleLibraryRequest(&model, &process_ui, &library_open, .{ .framing = strip }, std.heap.page_allocator, init.io);
+        }
+        if (rolls.library_request) {
+            rolls.library_request = false;
+            model.show(.library);
+        }
+        if (open_dialog.take()) |joined| {
+            defer std.heap.page_allocator.free(joined);
+            var paths: std.ArrayList([]const u8) = .empty;
+            defer paths.deinit(std.heap.page_allocator);
+            var it = std.mem.splitScalar(u8, joined, '\n');
+            while (it.next()) |path| paths.append(std.heap.page_allocator, path) catch {};
+            model.openPositives(std.heap.page_allocator, init.io, paths.items, output_dir) catch |err| setProcessUiError(&model, err);
+            model.show(.library);
+            library.last_sync_ms = 0;
+        }
+        // Each positive exported: say so, and let the Library see it.
+        {
+            var message_buffer: [320]u8 = undefined;
+            const last = positive_worker.lastMessage(&message_buffer);
+            if (last.finished != positive_exports_seen) {
+                positive_exports_seen = last.finished;
+                model.setStatus(last.text);
+                library.last_sync_ms = 0;
+            }
+        }
+        if (model.image_step_request != 0 and !process_worker.isRunning()) {
+            const step = model.image_step_request;
+            model.image_step_request = 0;
+            (if (step < 0)
+                startPreviousProcessingImage(&model, &process_worker, std.heap.page_allocator, init.io, processingPreviewSize(&process_ui))
+            else
+                startNextProcessingImage(&model, &process_worker, std.heap.page_allocator, init.io, processingPreviewSize(&process_ui))) catch |err| setProcessUiError(&model, err);
+        }
+        finishLibraryOpen(&model, &process_worker, processingPreviewSize(&process_ui), &library_open);
+        if (positive_smoke and !positive_smoke_done) {
+            positive_smoke_done = try stepPositiveSmoke(&model, &frame_preview, &library, &process_export_worker, &process_ui, &rolls, &positive_smoke_step);
+        }
+        if (develop_smoke and !develop_smoke_done) {
+            develop_smoke_done = try stepDevelopSmoke(&model, &frame_preview, &compare_preview, init.io, &develop_smoke_step);
+        }
+        if (library_smoke and !library_smoke_done) {
+            library_smoke_done = try stepLibrarySmoke(&library, &model, &process_worker, &library_open, &library_smoke_step);
         }
         if (model.active_view.isProcessing() and model.takeProcessAutoDetectPending()) {
             startProcessAutoDetect(
@@ -835,22 +947,25 @@ pub fn main(init: std.process.Init) !void {
         if (!scanControlsEqual(scan_controls_before_workers, model.scan_controls)) {
             _ = model.saveScannerConfig(std.heap.page_allocator, init.io, scanner_config_path) catch false;
         }
-        _ = maybeRefreshGalleryFiles(
-            &model,
-            &gallery_transform,
-            std.heap.page_allocator,
-            init.io,
-            c.SDL_GetTicks(),
-            &last_gallery_refresh_ms,
-        ) catch |err| setGalleryUiError(&model, err);
+        if (model.active_view == .frame) {
+            filmstrip.draw(&ctx, &model);
+            frame_view.drawCanvasLabels(&ctx, renderer, &model);
+        }
+        if (model.active_view == .frame or model.active_view == .print) frame_view.drawDminNote(&ctx, renderer, &frame_preview);
+        if (model.active_view == .scan and preview_worker.last_preview == null) drawScanCanvasPrompt(&ctx, renderer, &model);
+        if (model.active_view == .print and model.process_selection_count != 0) {
+            if (print_panel.pageSummary(printAspect(&model, &frame_preview))) |summary| frame_view.drawCanvasNote(&ctx, renderer, "Print Summary", 0, summary);
+        }
         drawFooterStatusBar(&ctx, &model, &process_worker, &process_export_worker);
 
         setRendererColor(renderer, chrome.runtime_ui_config.palette().background);
         _ = c.SDL_RenderClear(renderer);
-        if (model.active_view == .gallery) {
-            renderGalleryTexture(renderer, &gallery_texture, &gallery_transform, &model, std.heap.page_allocator);
+        if (model.active_view == .library) {
+            // The grid is a Nuklear window.
         } else if (model.active_view == .frame) {
-            renderFrameTexture(renderer, &frame_preview, &model);
+            renderFrameTexture(renderer, &frame_preview, &compare_preview, &model);
+        } else if (model.active_view == .print) {
+            renderPrintSheet(renderer, &frame_preview, &print_panel, &model);
         } else if (model.active_view == .strip) {
             renderProcessTexture(renderer, init.io, &process_texture, &inverted_preview_worker, &model, &process_selection_interaction, &process_transform);
         } else {
@@ -859,16 +974,10 @@ pub fn main(init: std.process.Init) !void {
             if (scan_sweep_smoke and frames >= 1) try assertScanSweepRendered(renderer, &model, preview_worker.last_preview, &scan_transform);
         }
         try nuklear_renderer.render(&ctx);
-        if ((preview_render_smoke or process_render_smoke or gallery_render_smoke) and !nuklear_render_probe_done) {
+        if ((preview_render_smoke or process_render_smoke) and !nuklear_render_probe_done) {
             try assertNuklearChromeRendered(renderer);
             if (process_render_smoke and (model.processing_preview == null or (!frame_render_smoke and process_texture.texture == null))) {
                 return error.ProcessRenderSmokeFailed;
-            }
-            if (gallery_render_smoke) {
-                const gallery_info = model.galleryInfo();
-                if (gallery_info.active_index == null or gallery_thumbnails.entries.len != gallery_info.image_count or !gallery_transform.isFitted()) {
-                    return error.GalleryThumbnailSmokeFailed;
-                }
             }
             nuklear_render_probe_done = true;
         }
@@ -900,7 +1009,7 @@ pub fn main(init: std.process.Init) !void {
                     const below = r.y + r.h + 3.0 * print_panel.item_height > @as(f32, @floatFromInt(window_h)) - 80.0;
                     const above = r.y < 40.0;
                     if (print_click_step == 0 and print_scroll_notches < 200 and (below or above)) {
-                        pushMouseWheel(r.x / 2.0, 200.0, if (above) 1.0 else -1.0);
+                        pushMouseWheel(r.x + r.w / 2.0, controlPanelRect().y + controlPanelRect().h / 2.0, if (above) 1.0 else -1.0);
                         print_scroll_notches += 1;
                     } else {
                         switch (print_click_step) {
@@ -914,6 +1023,8 @@ pub fn main(init: std.process.Init) !void {
                                     std.debug.print("native frame print smoke: the Paper pulldown did not select ({d})\n", .{print_paper_before});
                                     return error.FramePrintSmokeFailed;
                                 }
+                                // The canvas has a sheet to lay the frame on.
+                                if (print_panel.sheet(1.5) == null) return error.FramePrintSmokeFailed;
                                 process_inverted_render_checked = true;
                             },
                             else => {},
@@ -928,7 +1039,14 @@ pub fn main(init: std.process.Init) !void {
                 model.process_frame_adjustments[0].set(.exposure_compensation, 1.0);
             } else if (frame_preview.shown.?.render_options.exposure_compensation == 1.0) {
                 if (frame_preview.width != 2 or frame_preview.height != 2) return error.FrameRenderSmokeFailed;
-                process_inverted_render_checked = true;
+                // The filmstrip's thumbnail follows the frame's look too.
+                const thumb = filmstrip.thumbs[0];
+                if (thumb.texture != null and filmstrip.pending == null and thumb.key != null and
+                    thumb.key.?.render_options.exposure_compensation == 1.0)
+                {
+                    if (!process_inverted_render_checked) try assertPanelToggle(window, renderer, &model);
+                    process_inverted_render_checked = true;
+                }
             }
         }
         if (scan_interaction_smoke and !scan_interaction_checked and preview_texture.texture != null) {
@@ -982,31 +1100,6 @@ pub fn main(init: std.process.Init) !void {
             try runProcessExportSmoke(&process_export_worker, &model, &process_ui);
             process_export_checked = true;
         }
-        if (gallery_interaction_smoke and !gallery_interactions_checked and gallery_transform.isFitted()) {
-            try runGalleryInteractionSmokeEvents(&gallery_transform, &model);
-            gallery_interactions_checked = true;
-        }
-        if (gallery_shortcut_smoke and !gallery_shortcuts_checked and gallery_transform.isFitted()) {
-            try runGalleryShortcutRefreshSmoke(
-                &model,
-                &gallery_transform,
-                &gallery_confirmation,
-                std.heap.page_allocator,
-                init.io,
-                &last_gallery_refresh_ms,
-            );
-            gallery_shortcuts_checked = true;
-        }
-        if (gallery_confirm_smoke and !gallery_confirmation_checked and gallery_transform.isFitted()) {
-            try runGalleryConfirmationSmoke(
-                &model,
-                &gallery_transform,
-                &gallery_confirmation,
-                std.heap.page_allocator,
-                init.io,
-            );
-            gallery_confirmation_checked = true;
-        }
         if (screenshot_path) |path| saveScreenshot(renderer, path);
         _ = c.SDL_RenderPresent(renderer);
         c.nk_clear(&ctx);
@@ -1047,12 +1140,25 @@ pub fn main(init: std.process.Init) !void {
             if (frames == 8) pushKey(c.SDLK_END);
             if (frames == 9) pushKeyWithMod(c.SDLK_V, c.SDL_KMOD_GUI);
         }
-        const smoke_min_frames: usize = if (roll_name_input_smoke) 12 else if (scan_interaction_smoke or scan_sweep_smoke or process_interaction_smoke or process_worker_smoke or process_selector_smoke or process_export_smoke or gallery_interaction_smoke or gallery_shortcut_smoke or gallery_confirm_smoke) 2 else 1;
-        const smoke_max_frames: usize = if (process_render_smoke) 120 else smoke_min_frames;
+        const smoke_min_frames: usize = if (roll_name_input_smoke) 12 else if (scan_interaction_smoke or scan_sweep_smoke or process_interaction_smoke or process_worker_smoke or process_selector_smoke or process_export_smoke) 2 else 1;
+        const smoke_max_frames: usize = if (process_render_smoke) 120 else if (library_smoke or develop_smoke or positive_smoke) 1200 else smoke_min_frames;
         const smoke_elapsed_ms = c.SDL_GetTicks() - smoke_started_ms;
-        if (smoke and frames >= smoke_min_frames and (!process_render_smoke or process_inverted_render_checked) and smoke_elapsed_ms >= smoke_hold_ms) running = false;
+        if (smoke and frames >= smoke_min_frames and (!process_render_smoke or process_inverted_render_checked) and
+            (!library_smoke or library_smoke_done) and (!develop_smoke or develop_smoke_done) and (!positive_smoke or positive_smoke_done) and smoke_elapsed_ms >= smoke_hold_ms) running = false;
         if (smoke and frames >= smoke_max_frames) {
             if (process_render_smoke and !process_inverted_render_checked) return error.ProcessRenderSmokeFailed;
+            if (positive_smoke and !positive_smoke_done) {
+                std.debug.print("native positive smoke: stuck at step {d}\n", .{positive_smoke_step});
+                return error.PositiveSmokeFailed;
+            }
+            if (develop_smoke and !develop_smoke_done) {
+                std.debug.print("native develop smoke: stuck at step {d}\n", .{develop_smoke_step});
+                return error.DevelopSmokeFailed;
+            }
+            if (library_smoke and !library_smoke_done) {
+                std.debug.print("native library smoke: stuck at step {d}\n", .{library_smoke_step});
+                return error.LibrarySmokeFailed;
+            }
             if (smoke_elapsed_ms >= smoke_hold_ms) running = false;
         }
         c.SDL_Delay(16);
@@ -1265,6 +1371,18 @@ fn runRollReframeSmoke(rolls: *roll_panel.RollPanel, model: *cerealgrain.native_
     if (!model.undoProcessSelections()) return error.RollReframeSmokeFailed;
     rolls.saveFramingIfEdited(model);
     if (try framingCx(allocator, io, strip) != 90.0) return error.RollReframeSmokeFailed;
+    // The Scan view's strip list has the strip, exported (the undo put back
+    // the framing it exported with); its Framing names the strip.
+    rolls.refreshStripRows(0, true);
+    if (rolls.strip_row_count != 1) return error.RollReframeSmokeFailed;
+    const row = rolls.strip_rows[0].text[0..rolls.strip_rows[0].text_len];
+    if (!std.mem.eql(u8, row, "Strip 1: 1 frame, exported")) {
+        std.debug.print("roll reframe smoke: strip row \"{s}\"\n", .{row});
+        return error.RollReframeSmokeFailed;
+    }
+    rolls.framing_request = 0;
+    const asked = rolls.takeFramingRequest() orelse return error.RollReframeSmokeFailed;
+    if (!std.mem.eql(u8, std.fs.path.basename(asked), std.fs.path.basename(strip))) return error.RollReframeSmokeFailed;
     // The smoke's frame then draws the Process view's roll export controls.
     model.active_view = .strip;
 }
@@ -1281,7 +1399,7 @@ fn framingCx(allocator: std.mem.Allocator, io: std.Io, strip: []const u8) !f64 {
 
 /// Closes a roll while its strip exports: Close Roll returns at once, the
 /// panel reports the export still finishing, and it completes afterwards.
-fn runRollCloseSmoke(rolls: *roll_panel.RollPanel, model: *cerealgrain.native_ui.State, io: std.Io) !void {
+fn runRollCloseSmoke(rolls: *roll_panel.RollPanel, model: *cerealgrain.native_ui.State, export_worker: *ProcessExportWorker, io: std.Io) !void {
     const allocator = std.heap.page_allocator;
     std.Io.Dir.cwd().deleteTree(io, roll_smoke_root) catch {};
     var roll = try cerealgrain.roll.Roll.create(allocator, io, model.scanner.output_dir, model.processing.output_dir, "close", .{ .dpi = 800 });
@@ -1300,6 +1418,14 @@ fn runRollCloseSmoke(rolls: *roll_panel.RollPanel, model: *cerealgrain.native_ui
     while (processor.status(&status_buffer) == null) : (waited_ms += 5) {
         if (waited_ms > 30_000) return error.RollCloseSmokeTimedOut;
         try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+    }
+    // The top bar shows the export, and the strip queued behind it, from
+    // any view.
+    var activity_buffer: [320]u8 = undefined;
+    const activity = top_bar.activityText(&activity_buffer, model, rolls, export_worker, null);
+    if (std.mem.indexOf(u8, activity, "Exporting ") == null or std.mem.indexOf(u8, activity, "1 more queued") == null) {
+        std.debug.print("roll close smoke: top bar activity was \"{s}\"\n", .{activity});
+        return error.RollCloseSmokeFailed;
     }
 
     const started = c.SDL_GetTicks();
@@ -1412,7 +1538,7 @@ fn assertRollSmoke(rolls: *roll_panel.RollPanel, model: *cerealgrain.native_ui.S
     if (!rolls.isActive()) return error.RollSmokeFailed;
     if (!std.mem.endsWith(u8, model.processing.input_dir, "/smoke-roll")) return error.RollSmokeFailed;
     if (!std.mem.endsWith(u8, model.processing.output_dir, "frames/smoke-roll")) return error.RollSmokeFailed;
-    if (!std.mem.eql(u8, model.processing_config.activeStock() orelse "", "kodak_portra")) return error.RollSmokeFailed;
+    if (!std.mem.eql(u8, model.activeStock() orelse "", "kodak_portra")) return error.RollSmokeFailed;
     const roll = &(rolls.active orelse return error.RollSmokeFailed);
     if (roll.dpi != 3200) return error.RollSmokeFailed;
     var saved = try cerealgrain.roll.Roll.open(std.heap.page_allocator, rolls.io, rolls.scans_root, rolls.frames_root, "smoke-roll");
@@ -1745,25 +1871,6 @@ fn seedProcessMutationSmoke(
     _ = try model.switchProcessingImage(allocator, 0, preview_size);
 }
 
-fn seedSyntheticGallery(model: *cerealgrain.native_ui.State, io: std.Io) !void {
-    const output_dir = ".zig-cache/tmp/cerealgrain-native-gallery-smoke";
-    const cwd = std.Io.Dir.cwd();
-    cwd.deleteTree(io, output_dir) catch {};
-    try cwd.createDirPath(io, output_dir);
-    const fixture = try cwd.readFileAlloc(
-        io,
-        "test/fixtures/tiff/rgb-thumb-ir.tiff",
-        std.heap.page_allocator,
-        .limited(128 * 1024),
-    );
-    defer std.heap.page_allocator.free(fixture);
-    try cwd.writeFile(io, .{ .sub_path = ".zig-cache/tmp/cerealgrain-native-gallery-smoke/roll_01_inv.tif", .data = fixture });
-    try cwd.writeFile(io, .{ .sub_path = ".zig-cache/tmp/cerealgrain-native-gallery-smoke/roll_02_inv.tif", .data = fixture });
-    model.processing.output_dir = output_dir;
-    _ = try model.refreshGalleryFiles(std.heap.page_allocator, io);
-    model.show(.gallery);
-}
-
 fn handleScanSelectionEvent(
     interaction: *ScanSelectionInteraction,
     model: *cerealgrain.native_ui.State,
@@ -1899,7 +2006,7 @@ fn canvasCursorShape(
             if (hitProcessSelection(model, process_interaction, rect, x, y, point.x, point.y)) |hit| return cursor.forProcessEdit(hit.mode);
             return if (screenToPreview(rect, x, y) != null) .crosshair else .default;
         },
-        .gallery => return .default,
+        .library, .print => return .default,
     }
 }
 
@@ -1914,87 +2021,6 @@ fn handleScanShortcutEvent(
         c.SDLK_ESCAPE, c.SDLK_DELETE => {
             model.scan_controls.selection = null;
             interaction.end();
-        },
-        else => {},
-    }
-}
-
-fn handleGalleryImageEvent(
-    transform: *GalleryViewTransform,
-    model: *const cerealgrain.native_ui.State,
-    event: c.SDL_Event,
-) void {
-    if (model.active_view != .gallery or model.currentGalleryFileName() == null) return;
-    switch (event.type) {
-        c.SDL_EVENT_WINDOW_RESIZED, c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => transform.requestFit(),
-        c.SDL_EVENT_MOUSE_WHEEL => {
-            const x = @as(f64, @floatCast(event.wheel.mouse_x));
-            const y = @as(f64, @floatCast(event.wheel.mouse_y));
-            if (pointInUiChrome(x, y)) return;
-            var wheel_y = event.wheel.y;
-            if (event.wheel.direction == c.SDL_MOUSEWHEEL_FLIPPED) wheel_y = -wheel_y;
-            transform.zoomAt(x, y, wheelZoomFactor(wheel_y, 1.1));
-        },
-        c.SDL_EVENT_MOUSE_BUTTON_DOWN => {
-            const x = @as(f64, @floatCast(event.button.x));
-            const y = @as(f64, @floatCast(event.button.y));
-            if (pointInUiChrome(x, y)) return;
-            if (event.button.clicks >= 2) {
-                transform.requestFit();
-            } else if (event.button.button == c.SDL_BUTTON_MIDDLE) {
-                transform.beginPan(x, y, event.button.button);
-            } else if (event.button.button == c.SDL_BUTTON_LEFT and transform.scale > 1.01) {
-                transform.beginPan(x, y, event.button.button);
-            }
-        },
-        c.SDL_EVENT_MOUSE_MOTION => {
-            transform.updatePan(
-                @as(f64, @floatCast(event.motion.x)),
-                @as(f64, @floatCast(event.motion.y)),
-            );
-        },
-        c.SDL_EVENT_MOUSE_BUTTON_UP => {
-            if (event.button.button == c.SDL_BUTTON_MIDDLE or event.button.button == c.SDL_BUTTON_LEFT) {
-                transform.endPan(event.button.button);
-            }
-        },
-        else => {},
-    }
-}
-
-fn handleGalleryShortcutEvent(
-    model: *cerealgrain.native_ui.State,
-    transform: *GalleryViewTransform,
-    confirmation: *GalleryConfirmation,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    event: c.SDL_Event,
-    last_refresh_ms: *u64,
-) !void {
-    if (model.active_view != .gallery) return;
-    switch (event.type) {
-        c.SDL_EVENT_KEY_DOWN => {
-            switch (event.key.key) {
-                c.SDLK_LEFT => {
-                    _ = try model.switchPreviousGalleryImage();
-                    transform.requestFit();
-                },
-                c.SDLK_RIGHT => {
-                    _ = try model.switchNextGalleryImage();
-                    transform.requestFit();
-                },
-                c.SDLK_DELETE, c.SDLK_BACKSPACE => {
-                    try trashGalleryFile(model, transform, confirmation, allocator, io);
-                    last_refresh_ms.* = c.SDL_GetTicks();
-                },
-                else => {},
-            }
-        },
-        c.SDL_EVENT_WINDOW_FOCUS_GAINED => {
-            if (try model.refreshGalleryFilesIfChanged(allocator, io)) {
-                transform.requestFit();
-            }
-            last_refresh_ms.* = c.SDL_GetTicks();
         },
         else => {},
     }
@@ -2041,8 +2067,22 @@ fn handleProcessSelectionEvent(
             }
             if (event.button.button != c.SDL_BUTTON_LEFT) return;
             const preview_point = screenToPreviewUnclamped(image_rect, screen_x, screen_y);
-            if (hitProcessSelection(model, interaction, image_rect, screen_x, screen_y, preview_point.x, preview_point.y)) |hit| {
+            // An armed Set rebate takes the next drag on the image, even one
+            // starting over a frame.
+            if (interaction.pending_draw == .rebate) {
+                const inside_preview_point = screenToPreview(image_rect, screen_x, screen_y) orelse return;
                 interaction.pending_draw = null;
+                model.process_active_selection = null;
+                model.process_rebate_rect = .{
+                    .x = inside_preview_point.x,
+                    .y = inside_preview_point.y,
+                    .w = 0.0,
+                    .h = 0.0,
+                };
+                interaction.beginDrawRebate(inside_preview_point.x, inside_preview_point.y);
+                return;
+            }
+            if (hitProcessSelection(model, interaction, image_rect, screen_x, screen_y, preview_point.x, preview_point.y)) |hit| {
                 switch (hit.target) {
                     .frame => {
                         const index = hit.index orelse return;
@@ -2056,30 +2096,18 @@ fn handleProcessSelectionEvent(
                     },
                 }
             } else if (screenToPreview(image_rect, screen_x, screen_y)) |inside_preview_point| {
-                if (interaction.pending_draw == .rebate) {
-                    interaction.pending_draw = null;
-                    model.process_active_selection = null;
-                    model.process_rebate_rect = .{
-                        .x = inside_preview_point.x,
-                        .y = inside_preview_point.y,
-                        .w = 0.0,
-                        .h = 0.0,
-                    };
-                    interaction.beginDrawRebate(inside_preview_point.x, inside_preview_point.y);
-                } else {
-                    const index = model.addProcessSelection(.{
-                        .x = inside_preview_point.x,
-                        .y = inside_preview_point.y,
-                        .w = 0.0,
-                        .h = 0.0,
-                        .angle = ui.last_angle,
-                        .rotation = ui.last_rotation,
-                    }) catch {
-                        model.setStatus("Too many frame selections");
-                        return;
-                    };
-                    interaction.beginDrawFrame(index, inside_preview_point.x, inside_preview_point.y);
-                }
+                const index = model.addProcessSelection(.{
+                    .x = inside_preview_point.x,
+                    .y = inside_preview_point.y,
+                    .w = 0.0,
+                    .h = 0.0,
+                    .angle = ui.last_angle,
+                    .rotation = ui.last_rotation,
+                }) catch {
+                    model.setStatus("Too many frame selections");
+                    return;
+                };
+                interaction.beginDrawFrame(index, inside_preview_point.x, inside_preview_point.y);
             }
         },
         c.SDL_EVENT_MOUSE_MOTION => {
@@ -2202,6 +2230,13 @@ fn handleProcessShortcutEvent(
         },
         c.SDLK_Z => {
             if ((event.key.mod & (c.SDL_KMOD_GUI | c.SDL_KMOD_CTRL)) != 0 and model.undoProcessSelections()) interaction.end();
+        },
+        c.SDLK_ESCAPE => if (interaction.pending_draw == .rebate) {
+            interaction.pending_draw = null;
+            model.setStatus("Set rebate cancelled");
+        } else if (interaction.active_target == null) {
+            // Framing done: back to the Library.
+            model.show(.library);
         },
         else => {},
     }
@@ -2379,22 +2414,6 @@ fn parseProcessAspectRatio(value: []const u8) ?f64 {
     return a / b;
 }
 
-fn maybeRefreshGalleryFiles(
-    model: *cerealgrain.native_ui.State,
-    transform: *GalleryViewTransform,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    now_ms: u64,
-    last_refresh_ms: *u64,
-) !bool {
-    if (model.active_view != .gallery) return false;
-    if (last_refresh_ms.* != 0 and now_ms >= last_refresh_ms.* and now_ms - last_refresh_ms.* < 500) return false;
-    last_refresh_ms.* = now_ms;
-    const changed = try model.refreshGalleryFilesIfChanged(allocator, io);
-    if (changed) transform.requestFit();
-    return changed;
-}
-
 fn runScanSelectionInteractionSmokeEvents(
     interaction: *ScanSelectionInteraction,
     model: *cerealgrain.native_ui.State,
@@ -2560,89 +2579,13 @@ fn runScanSelectionInteractionSmokeEvents(
     transform.requestFit();
 }
 
-fn runGalleryInteractionSmokeEvents(transform: *GalleryViewTransform, model: *const cerealgrain.native_ui.State) !void {
-    const start_scale = transform.scale;
-
-    var event: c.SDL_Event = undefined;
-    event.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
-    event.button.button = c.SDL_BUTTON_LEFT;
-    event.button.clicks = 1;
-    event.button.x = 800.0;
-    event.button.y = 500.0;
-    handleGalleryImageEvent(transform, model, event);
-    if (transform.panning) return error.GalleryInteractionSmokeFailed;
-
-    event = undefined;
-    event.type = c.SDL_EVENT_MOUSE_WHEEL;
-    event.wheel.mouse_x = 800.0;
-    event.wheel.mouse_y = 500.0;
-    event.wheel.y = 1.0;
-    event.wheel.direction = c.SDL_MOUSEWHEEL_NORMAL;
-    handleGalleryImageEvent(transform, model, event);
-    if (transform.scale <= start_scale) return error.GalleryInteractionSmokeFailed;
-
-    const zoomed_x = transform.offset_x;
-    const zoomed_y = transform.offset_y;
-    event = undefined;
-    event.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
-    event.button.button = c.SDL_BUTTON_LEFT;
-    event.button.clicks = 1;
-    event.button.x = 800.0;
-    event.button.y = 500.0;
-    handleGalleryImageEvent(transform, model, event);
-
-    event = undefined;
-    event.type = c.SDL_EVENT_MOUSE_MOTION;
-    event.motion.x = 830.0;
-    event.motion.y = 525.0;
-    handleGalleryImageEvent(transform, model, event);
-
-    event = undefined;
-    event.type = c.SDL_EVENT_MOUSE_BUTTON_UP;
-    event.button.button = c.SDL_BUTTON_LEFT;
-    handleGalleryImageEvent(transform, model, event);
-    if (transform.panning or (transform.offset_x == zoomed_x and transform.offset_y == zoomed_y)) {
-        return error.GalleryInteractionSmokeFailed;
-    }
-
-    const left_drag_x = transform.offset_x;
-    const left_drag_y = transform.offset_y;
-    event = undefined;
-    event.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
-    event.button.button = c.SDL_BUTTON_MIDDLE;
-    event.button.clicks = 1;
-    event.button.x = 800.0;
-    event.button.y = 500.0;
-    handleGalleryImageEvent(transform, model, event);
-
-    event = undefined;
-    event.type = c.SDL_EVENT_MOUSE_MOTION;
-    event.motion.x = 850.0;
-    event.motion.y = 535.0;
-    handleGalleryImageEvent(transform, model, event);
-
-    event = undefined;
-    event.type = c.SDL_EVENT_MOUSE_BUTTON_UP;
-    event.button.button = c.SDL_BUTTON_MIDDLE;
-    handleGalleryImageEvent(transform, model, event);
-    if (transform.panning or (transform.offset_x == left_drag_x and transform.offset_y == left_drag_y)) {
-        return error.GalleryInteractionSmokeFailed;
-    }
-
-    event = undefined;
-    event.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
-    event.button.button = c.SDL_BUTTON_LEFT;
-    event.button.clicks = 2;
-    event.button.x = 800.0;
-    event.button.y = 500.0;
-    handleGalleryImageEvent(transform, model, event);
-    if (!transform.needs_fit) return error.GalleryInteractionSmokeFailed;
-
-    transform.needs_fit = false;
-    event = undefined;
-    event.type = c.SDL_EVENT_WINDOW_RESIZED;
-    handleGalleryImageEvent(transform, model, event);
-    if (!transform.needs_fit) return error.GalleryInteractionSmokeFailed;
+/// A box's right-hand rotate handle, or its left one when the panel covers
+/// that.
+fn visibleRotateHandle(image_rect: cerealgrain.native_ui.PreviewScreenRect, box: cerealgrain.native_ui.ProcessSelection) selection_geometry.ProcessScreenPoint {
+    const reach = box.w / 2.0 + processRotationHandleOffsetPreview(image_rect);
+    const right = selectionLocalToScreen(image_rect, box, reach, 0.0);
+    if (!chrome.pointInUiChrome(right.x, right.y)) return right;
+    return selectionLocalToScreen(image_rect, box, -reach, 0.0);
 }
 
 fn runProcessSelectionInteractionSmokeEvents(
@@ -2757,12 +2700,7 @@ fn runProcessSelectionInteractionSmokeEvents(
     }
 
     const resized = model.process_selections[0];
-    const rotate_handle = selectionLocalToScreen(
-        image_rect,
-        resized,
-        resized.w / 2.0 + processRotationHandleOffsetPreview(image_rect),
-        0.0,
-    );
+    const rotate_handle = visibleRotateHandle(image_rect, resized);
     const rotate_center = selectionLocalToScreen(image_rect, resized, 0.0, 0.0);
     event = undefined;
     event.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
@@ -2808,7 +2746,7 @@ fn runProcessSelectionInteractionSmokeEvents(
     if (model.process_selection_count != add_count + 1) return error.ProcessInteractionSmokeFailed;
     handleProcessShortcutEvent(interaction, model, event, false);
     if (model.process_selection_count != add_count) return error.ProcessInteractionSmokeFailed;
-    model.active_view = .gallery;
+    model.active_view = .library;
     model.process_active_selection = 0;
     handleProcessShortcutEvent(interaction, model, event, false);
     if (model.process_selection_count != add_count) return error.ProcessInteractionSmokeFailed;
@@ -2818,8 +2756,31 @@ fn runProcessSelectionInteractionSmokeEvents(
     handleProcessShortcutEvent(interaction, model, event, false);
     if (add_count == 0 or model.process_selection_count != add_count - 1) return error.ProcessInteractionSmokeFailed;
 
+    // Esc disarms Set rebate, saying so; armed, a drag starting over a
+    // frame draws the rebate.
+    interaction.pending_draw = .rebate;
+    event.key.key = c.SDLK_ESCAPE;
+    handleProcessShortcutEvent(interaction, model, event, false);
+    if (interaction.pending_draw != null or !std.mem.eql(u8, model.status, "Set rebate cancelled")) return error.ProcessInteractionSmokeFailed;
+    if (model.process_selection_count > 0) {
+        interaction.pending_draw = .rebate;
+        const over = selectionLocalToScreen(image_rect, model.process_selections[0], 0.0, 0.0);
+        const frames_before = model.process_selection_count;
+        event = undefined;
+        event.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
+        event.button.button = c.SDL_BUTTON_LEFT;
+        event.button.x = @floatCast(over.x);
+        event.button.y = @floatCast(over.y);
+        handleProcessSelectionEvent(interaction, transform, model, ui, renderer, process_worker, config_path, event);
+        if (interaction.mode != .draw_rebate or interaction.pending_draw != null or model.process_selection_count != frames_before) return error.ProcessInteractionSmokeFailed;
+        interaction.end();
+        interaction.mode = .move;
+    }
+
     model.process_selection_count = 0;
     model.process_active_selection = null;
+    // The earlier steps' rebate would take the draw's first click.
+    model.process_rebate_rect = null;
     interaction.end();
     interaction.rebate_active = false;
     const draw_start_x = image_rect.x + image_rect.w * 0.70;
@@ -2879,12 +2840,7 @@ fn runProcessSelectionInteractionSmokeEvents(
     interaction.end();
     interaction.rebate_active = true;
 
-    const rebate_rot_handle = selectionLocalToScreen(
-        image_rect,
-        model.process_rebate_rect.?,
-        model.process_rebate_rect.?.w / 2.0 + processRotationHandleOffsetPreview(image_rect),
-        0.0,
-    );
+    const rebate_rot_handle = visibleRotateHandle(image_rect, model.process_rebate_rect.?);
     const rebate_rot_center = selectionLocalToScreen(image_rect, model.process_rebate_rect.?, 0.0, 0.0);
     const rebate_angle = model.process_rebate_rect.?.angle;
     event = undefined;
@@ -2903,80 +2859,6 @@ fn runProcessSelectionInteractionSmokeEvents(
         return error.ProcessInteractionSmokeFailed;
     }
     interaction.end();
-}
-
-fn runGalleryShortcutRefreshSmoke(
-    model: *cerealgrain.native_ui.State,
-    transform: *GalleryViewTransform,
-    confirmation: *GalleryConfirmation,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    last_refresh_ms: *u64,
-) !void {
-    if (model.galleryInfo().image_count < 2) return error.GalleryShortcutSmokeFailed;
-
-    var event: c.SDL_Event = undefined;
-    event.type = c.SDL_EVENT_KEY_DOWN;
-    event.key.key = c.SDLK_RIGHT;
-    try handleGalleryShortcutEvent(model, transform, confirmation, allocator, io, event, last_refresh_ms);
-    if (model.galleryInfo().active_index != 1) return error.GalleryShortcutSmokeFailed;
-
-    event = undefined;
-    event.type = c.SDL_EVENT_KEY_DOWN;
-    event.key.key = c.SDLK_LEFT;
-    try handleGalleryShortcutEvent(model, transform, confirmation, allocator, io, event, last_refresh_ms);
-    if (model.galleryInfo().active_index != 0) return error.GalleryShortcutSmokeFailed;
-
-    event = undefined;
-    event.type = c.SDL_EVENT_KEY_DOWN;
-    event.key.key = c.SDLK_BACKSPACE;
-    try handleGalleryShortcutEvent(model, transform, confirmation, allocator, io, event, last_refresh_ms);
-    if (model.galleryInfo().image_count != 1) return error.GalleryShortcutSmokeFailed;
-
-    const fixture = try std.Io.Dir.cwd().readFileAlloc(
-        io,
-        "test/fixtures/tiff/rgb-thumb-ir.tiff",
-        allocator,
-        .limited(128 * 1024),
-    );
-    defer allocator.free(fixture);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ".zig-cache/tmp/cerealgrain-native-gallery-smoke/roll_03_inv.tif", .data = fixture });
-
-    last_refresh_ms.* = 0;
-    if (!(try maybeRefreshGalleryFiles(model, transform, allocator, io, 500, last_refresh_ms))) {
-        return error.GalleryShortcutSmokeFailed;
-    }
-    if (model.galleryInfo().image_count != 2) return error.GalleryShortcutSmokeFailed;
-    if (try maybeRefreshGalleryFiles(model, transform, allocator, io, 600, last_refresh_ms)) {
-        return error.GalleryShortcutSmokeFailed;
-    }
-}
-
-fn runGalleryConfirmationSmoke(
-    model: *cerealgrain.native_ui.State,
-    transform: *GalleryViewTransform,
-    confirmation: *GalleryConfirmation,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-) !void {
-    const initial_count = model.galleryInfo().image_count;
-    if (initial_count < 2) return error.GalleryConfirmationSmokeFailed;
-
-    try requestGalleryConfirmation(model, confirmation, allocator);
-    if (!confirmation.pending() or model.galleryInfo().image_count != initial_count) {
-        return error.GalleryConfirmationSmokeFailed;
-    }
-    confirmation.deinit(allocator);
-    if (model.galleryInfo().image_count != initial_count) return error.GalleryConfirmationSmokeFailed;
-
-    try trashGalleryFile(model, transform, confirmation, allocator, io);
-    if (model.galleryInfo().image_count != initial_count - 1) return error.GalleryConfirmationSmokeFailed;
-
-    try requestGalleryConfirmation(model, confirmation, allocator);
-    try executeGalleryConfirmation(model, transform, confirmation, allocator, io);
-    if (confirmation.pending() or model.galleryInfo().image_count != initial_count - 2) {
-        return error.GalleryConfirmationSmokeFailed;
-    }
 }
 
 fn runProcessConfirmationSmoke(
@@ -3080,7 +2962,7 @@ fn runProcessDumpSmoke(
     defer buffer.deinit();
     var writer = ProcessDumpSmokeWriter{ .buffer = &buffer };
     try model.dumpProcessSelectionsTo(&writer);
-    if (!std.mem.eql(u8, model.status, "Dumped 1 selections to server console")) {
+    if (!std.mem.eql(u8, model.status, "Wrote 1 frame positions to the log (the terminal, or logs/ for the app)")) {
         return error.ProcessDumpSmokeFailed;
     }
     if (!std.mem.containsAtLeast(u8, buffer.items, 1, "=== Selections (1 frames) ===") or
@@ -3091,12 +2973,468 @@ fn runProcessDumpSmoke(
     }
 }
 
+/// Tab hides the panel and the canvas takes its width; Tab again brings it
+/// back. Leaves it hidden, so a screenshot shows that layout.
+fn assertPanelToggle(window: *c.SDL_Window, renderer: *c.SDL_Renderer, model: *cerealgrain.native_ui.State) !void {
+    const out = chrome.renderLogicalSize(renderer) orelse return error.PanelToggleSmokeFailed;
+    const shown = chrome.canvasArea(out.w, out.h);
+    const panel = controlPanelRect();
+    var event: c.SDL_Event = undefined;
+    event.type = c.SDL_EVENT_KEY_DOWN;
+    event.key.key = c.SDLK_TAB;
+    event.key.mod = 0;
+    top_bar.handleKey(model, event, true);
+    if (chrome.panel_hidden) return error.PanelToggleSmokeFailed;
+    top_bar.handleKey(model, event, false);
+    updateUiChromeRects(window, model);
+    const hidden = chrome.canvasArea(out.w, out.h);
+    if (!chrome.panel_hidden or hidden.w < shown.w + @as(c_int, @intFromFloat(panel.w)) - 1) return error.PanelToggleSmokeFailed;
+    if (chrome.pointInUiChrome(panel.x + panel.w / 2.0, panel.y + panel.h / 2.0)) return error.PanelToggleSmokeFailed;
+    if (chrome.filmstripRect().w < @as(f32, @floatFromInt(out.w)) - 1.0) return error.PanelToggleSmokeFailed;
+    top_bar.handleKey(model, event, false);
+    updateUiChromeRects(window, model);
+    if (chrome.panel_hidden or chrome.canvasArea(out.w, out.h).w != shown.w) return error.PanelToggleSmokeFailed;
+    top_bar.handleKey(model, event, false);
+}
+
+const library_smoke_root = ".zig-cache/tmp/cerealgrain-native-library-smoke";
+const positive_smoke_root = ".zig-cache/tmp/cerealgrain-native-positive-smoke";
+const positive_smoke_width = 120;
+const positive_smoke_height = 80;
+
+/// Pixels of the smoke's positive: smooth colour ramps, 8-bit.
+fn positiveSmokePixels() [positive_smoke_width * positive_smoke_height * 3]u8 {
+    var pixels: [positive_smoke_width * positive_smoke_height * 3]u8 = undefined;
+    for (0..positive_smoke_height) |y| for (0..positive_smoke_width) |x| {
+        const i = (y * positive_smoke_width + x) * 3;
+        pixels[i] = @intCast(x * 2);
+        pixels[i + 1] = @intCast(y * 3);
+        pixels[i + 2] = @intCast((x + y) % 256);
+    };
+    return pixels;
+}
+
+/// A folder of digital positives: one 8-bit sRGB TIFF.
+fn setupPositiveSmoke(io: std.Io) !void {
+    std.Io.Dir.cwd().deleteTree(io, positive_smoke_root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, positive_smoke_root ++ "/photos");
+    const pixels = positiveSmokePixels();
+    try cerealgrain.tiff.writeImage(std.heap.page_allocator, positive_smoke_root ++ "/photos/photo.tif", .{ .width = positive_smoke_width, .height = positive_smoke_height, .samples_per_pixel = 3, .bits_per_sample = 8, .data = &pixels }, .{});
+}
+
+/// Opened as a positive, the photo renders As Shot in the Frame view, one
+/// frame, whole; Export This Frame writes it through the positives'
+/// worker with its pixels kept; the Library reads it and draws it.
+fn stepPositiveSmoke(
+    model: *cerealgrain.native_ui.State,
+    preview: *const frame_view.FramePreview,
+    library: *library_ui.Library,
+    export_worker: *ProcessExportWorker,
+    ui: *const ProcessUiState,
+    rolls: *const roll_panel.RollPanel,
+    step: *usize,
+) !bool {
+    const output = positive_smoke_root ++ "/frames/photos/photo.tif";
+    switch (step.*) {
+        0 => {
+            if (!model.isPositive() or model.process_selection_count != 1) return false;
+            const shown = preview.shown orelse return false;
+            if (preview.pending != null) return false;
+            if (shown.render_options.input != .positive or shown.render_options.auto_exposure != 0.0 or !shown.crop.positive) return error.PositiveSmokeFailed;
+            try runFrameExport(model, export_worker, ui, rolls, null);
+            step.* = 1;
+        },
+        1 => {
+            if (positive_exports.?.isBusy()) return false;
+            const written = cerealgrain.tiff.loadRgbPage(std.heap.page_allocator, output) catch return error.PositiveSmokeFailed;
+            defer written.deinit(std.heap.page_allocator);
+            if (written.width != positive_smoke_width or written.bits_per_sample != 16) return error.PositiveSmokeFailed;
+            // The default space may be wider than sRGB (Rec. 2020 on the
+            // Mac): then only the greys keep their numbers; check those.
+            const pixels = positiveSmokePixels();
+            const samples = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(written.data)));
+            var worst: u32 = 0;
+            for (0..pixels.len / 3) |p| {
+                const r = pixels[p * 3];
+                if (r != pixels[p * 3 + 1] or r != pixels[p * 3 + 2]) continue;
+                for (0..3) |ch| worst = @max(worst, @as(u32, @intCast(@abs(@as(i32, r) * 257 - @as(i32, samples[p * 3 + ch])))));
+            }
+            if (worst > 64) {
+                std.debug.print("native positive smoke: greys moved by {d}\n", .{worst});
+                return error.PositiveSmokeFailed;
+            }
+            model.show(.library);
+            step.* = 2;
+        },
+        2 => {
+            if (library.entries.items.len != 1 or library.pending != null) return false;
+            const entry = &library.entries.items[0];
+            if (entry.reading or entry.data == null or entry.thumbs.len != 1 or entry.thumbs[0].texture == null) return false;
+            if (entry.export_state != .current) return false;
+            return true;
+        },
+        else => return true,
+    }
+    return false;
+}
+const develop_smoke_root = ".zig-cache/tmp/cerealgrain-native-develop-smoke";
+
+/// One scan with two frames placed by hand.
+fn setupDevelopSmoke(io: std.Io) !void {
+    const allocator = std.heap.page_allocator;
+    std.Io.Dir.cwd().deleteTree(io, develop_smoke_root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, develop_smoke_root ++ "/scans");
+    const scan = develop_smoke_root ++ "/scans/scan_0001_rgbir_800dpi.tiff";
+    try writeSmokeStripSized(scan, 1200, 2400);
+    try cerealgrain.roll.saveFramingFile(allocator, io, scan, .{ .frames = &.{
+        .{ .cx = 600.0, .cy = 600.0, .w = 1000.0, .h = 700.0 },
+        .{ .cx = 600.0, .cy = 1700.0, .w = 1000.0, .h = 700.0 },
+    } });
+}
+
+/// The roll look applies under a frame's own; Cmd+Z undoes a frame's edit;
+/// Cmd+C and Cmd+V copy a look to another frame; P pins the look and
+/// renders it beside the frame, which keeps it while the look changes;
+/// holding \ renders the frame without its look; the roll look is saved as
+/// look.json. Returns true once every step has passed.
+fn stepDevelopSmoke(
+    model: *cerealgrain.native_ui.State,
+    preview: *const frame_view.FramePreview,
+    compare: *const frame_view.FramePreview,
+    io: std.Io,
+    step: *usize,
+) !bool {
+    switch (step.*) {
+        0 => {
+            if (model.process_selection_count != 2 or preview.shown == null or preview.pending != null) return false;
+            model.look_target = .folder;
+            model.trackLookEdits(false);
+            model.setLookSetting(0, .render_contrast, 2.0);
+            model.trackLookEdits(false);
+            model.look_target = .frame;
+            model.trackLookEdits(false);
+            model.setLookSetting(0, .exposure_compensation, 1.0);
+            model.trackLookEdits(false);
+            const options = model.frameRenderOptions(0);
+            if (@abs(options.contrast - 2.0) > 1e-9 or @abs(options.exposure_compensation - 1.0) > 1e-9) return error.DevelopSmokeFailed;
+            if (model.lookSource(1, .render_contrast) != .folder) return error.DevelopSmokeFailed;
+            pushKeyWithMod(c.SDLK_Z, c.SDL_KMOD_GUI);
+            step.* = 1;
+        },
+        1 => {
+            if (model.process_frame_adjustments[0].get(.exposure_compensation) != null) return false;
+            model.setLookSetting(0, .color_temp, 0.4);
+            model.trackLookEdits(false);
+            pushKeyWithMod(c.SDLK_C, c.SDL_KMOD_GUI);
+            step.* = 2;
+        },
+        2 => {
+            if (model.look_clipboard == null) return false;
+            model.frame_view_index = 1;
+            pushKeyWithMod(c.SDLK_V, c.SDL_KMOD_GUI);
+            step.* = 3;
+        },
+        3 => {
+            if (model.process_frame_adjustments[1].get(.color_temp) != 0.4) return false;
+            pushKey(c.SDLK_P);
+            step.* = 4;
+        },
+        4 => {
+            const pin = model.pinnedLookShown() orelse return false;
+            const pinned = compare.shown orelse return false;
+            if (compare.pending != null or !std.meta.eql(pinned.render_options, pin.options)) return false;
+            // An edit after pinning changes the frame, not the reference.
+            model.setLookSetting(1, .color_temp, 0.1);
+            model.trackLookEdits(false);
+            if (std.meta.eql(model.frameRenderOptions(1), pin.options)) return error.DevelopSmokeFailed;
+            step.* = 40;
+        },
+        40 => {
+            const pin = model.pinnedLookShown() orelse return error.DevelopSmokeFailed;
+            const pinned = compare.shown orelse return false;
+            const current = preview.shown orelse return false;
+            if (compare.pending != null or preview.pending != null) return false;
+            if (!std.meta.eql(pinned.render_options, pin.options) or !std.meta.eql(current.render_options, model.frameRenderOptions(1))) return false;
+            // The colour contrast switch, off then on, reaches the preview.
+            model.setLookSetting(1, .color_contrast, 0.0);
+            model.trackLookEdits(false);
+            step.* = 41;
+        },
+        41, 42 => {
+            const current = preview.shown orelse return false;
+            if (preview.pending != null or !std.meta.eql(current.render_options, model.frameRenderOptions(1))) return false;
+            const want_on = step.* == 42;
+            if ((current.render_options.chroma != null) != want_on) return error.DevelopSmokeFailed;
+            if (!want_on) {
+                model.setLookSetting(1, .color_contrast, 1.0);
+                model.trackLookEdits(false);
+                step.* = 42;
+                return false;
+            }
+            var down: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+            down.type = c.SDL_EVENT_KEY_DOWN;
+            down.key.key = c.SDLK_BACKSLASH;
+            down.key.down = true;
+            _ = c.SDL_PushEvent(&down);
+            step.* = 5;
+        },
+        5 => {
+            if (!model.show_before) return false;
+            const shown = preview.shown orelse return false;
+            if (preview.pending != null or !std.meta.eql(shown.render_options, model.beforeRenderOptions())) return false;
+            var up: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+            up.type = c.SDL_EVENT_KEY_UP;
+            up.key.key = c.SDLK_BACKSLASH;
+            _ = c.SDL_PushEvent(&up);
+            step.* = 6;
+        },
+        6 => {
+            if (model.show_before or model.looksUnsaved()) return false;
+            const look = try cerealgrain.processing.frame_adjust.loadFolderLook(std.heap.page_allocator, io, develop_smoke_root ++ "/scans/scan_0001_rgbir_800dpi.tiff");
+            if (look.get(.render_contrast) != 2.0) return error.DevelopSmokeFailed;
+            return true;
+        },
+        else => return true,
+    }
+    return false;
+}
+
+/// Two scans: the first detected, its first frame with a look of its own;
+/// the second with two frames placed by hand.
+fn setupLibrarySmoke(io: std.Io) !void {
+    const allocator = std.heap.page_allocator;
+    std.Io.Dir.cwd().deleteTree(io, library_smoke_root) catch {};
+    std.Io.Dir.cwd().deleteTree(io, ".zig-cache/tmp/cerealgrain-library-cache-smoke") catch {};
+    try std.Io.Dir.cwd().createDirPath(io, library_smoke_root ++ "/scans");
+    const first = library_smoke_root ++ "/scans/scan_0001_rgbir_800dpi.tiff";
+    const second = library_smoke_root ++ "/scans/scan_0002_rgbir_800dpi.tiff";
+    try writeSmokeStripSized(first, 1600, 4800);
+    try writeSmokeStripSized(second, 1200, 2400);
+    var look = cerealgrain.processing.frame_adjust.Adjustments{};
+    look.set(.exposure_compensation, 1.0);
+    try cerealgrain.processing.frame_adjust.save(allocator, io, first, &.{look});
+    try cerealgrain.roll.saveFramingFile(allocator, io, second, .{ .frames = &.{
+        .{ .cx = 600.0, .cy = 600.0, .w = 1000.0, .h = 700.0 },
+        .{ .cx = 600.0, .cy = 1700.0, .w = 1000.0, .h = 700.0 },
+    } });
+}
+
+/// The Library reads both scans and draws their thumbnails; a double click
+/// on the hand-framed scan's second frame opens it in the Frame view;
+/// Framing opens the first scan in the Strip view, and Esc goes back.
+/// Returns true once every step has passed.
+fn stepLibrarySmoke(
+    library: *library_ui.Library,
+    model: *cerealgrain.native_ui.State,
+    process_worker: *ProcessWorker,
+    open: *?LibraryOpen,
+    step: *usize,
+) !bool {
+    switch (step.*) {
+        0 => {
+            if (library.entries.items.len != 2 or library.pending != null) return false;
+            for (library.entries.items) |entry| {
+                if (entry.reading or entry.data == null) return false;
+                for (entry.thumbs) |thumb| if (thumb.key == null) return false;
+            }
+            const detected = &library.entries.items[0];
+            const by_hand = &library.entries.items[1];
+            if (detected.data.?.hand_framed or detected.data.?.frames.len == 0) return error.LibrarySmokeFailed;
+            if (detected.adjustments.len == 0 or detected.adjustments[0].isEmpty()) return error.LibrarySmokeFailed;
+            if (detected.thumbs[0].texture == null) return error.LibrarySmokeFailed;
+            if (!by_hand.data.?.hand_framed or by_hand.data.?.frames.len != 2) return error.LibrarySmokeFailed;
+            for (library.cells.items) |cell| {
+                if (cell.selection.entry != 1 or cell.selection.frame != 1) continue;
+                var event: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+                event.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
+                event.button.button = c.SDL_BUTTON_LEFT;
+                event.button.down = true;
+                event.button.clicks = 2;
+                event.button.x = cell.rect.x + cell.rect.w / 2.0;
+                event.button.y = cell.rect.y + cell.rect.h / 2.0;
+                _ = c.SDL_PushEvent(&event);
+                step.* = 1;
+                return false;
+            }
+            // Off screen: selecting it scrolls it into view.
+            library.selected = .{ .entry = 1, .frame = 1 };
+            library.scroll_to_selected = true;
+            return false;
+        },
+        1 => {
+            if (open.* != null or model.active_view != .frame) return false;
+            const current = model.currentProcessingImagePath() orelse return false;
+            if (!std.mem.endsWith(u8, current, "scan_0002_rgbir_800dpi.tiff") or model.frame_view_index != 1) return error.LibrarySmokeFailed;
+            library.request = .{ .framing = library.entries.items[0].path };
+            step.* = 2;
+            return false;
+        },
+        2 => {
+            if (open.* != null or model.active_view != .strip or process_worker.isRunning()) return false;
+            const current = model.currentProcessingImagePath() orelse return false;
+            if (!std.mem.endsWith(u8, current, "scan_0001_rgbir_800dpi.tiff")) return error.LibrarySmokeFailed;
+            pushKey(c.SDLK_ESCAPE);
+            step.* = 3;
+            return false;
+        },
+        else => return model.active_view == .library,
+    }
+}
+
+/// Where the Library keeps what it found in each scan: the system's cache
+/// folder (`CEREALGRAIN_CACHE_DIR` overrides it); smokes use a scratch one.
+fn libraryCacheDir(buffer: []u8, environ: *std.process.Environ.Map, smoke: bool) ?[]const u8 {
+    if (smoke) return ".zig-cache/tmp/cerealgrain-library-cache-smoke";
+    if (environ.get("CEREALGRAIN_CACHE_DIR")) |dir| return std.fmt.bufPrint(buffer, "{s}/library", .{dir}) catch null;
+    const home = environ.get("HOME") orelse return null;
+    if (builtin.os.tag == .macos) return std.fmt.bufPrint(buffer, "{s}/Library/Caches/CerealGrain/library", .{home}) catch null;
+    if (environ.get("XDG_CACHE_HOME")) |dir| return std.fmt.bufPrint(buffer, "{s}/cerealgrain/library", .{dir}) catch null;
+    return std.fmt.bufPrint(buffer, "{s}/.cache/cerealgrain/library", .{home}) catch null;
+}
+
+/// The Library detects frames as the Strip view would now.
+fn libraryDetectSettings(ui: *const ProcessUiState, model: *const cerealgrain.native_ui.State) cerealgrain.native_ui_library_worker.DetectSettings {
+    const options = processAutoDetectOptions(ui);
+    return .{
+        .positive = model.isPositive(),
+        .format = options.format,
+        .n_frames = options.n_frames,
+        .exact_aspect = options.exact_aspect,
+        .scale_percent = @floatCast(ui.scale_percent),
+        .rotation = ui.last_rotation,
+        .preview_size = processingPreviewSize(ui),
+    };
+}
+
+const LibraryOpen = struct {
+    path_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    path_len: usize = 0,
+    /// The frame to show in the Frame view; null opens the Strip view.
+    frame: ?usize,
+
+    fn path(self: *const LibraryOpen) []const u8 {
+        return self.path_buffer[0..self.path_len];
+    }
+};
+
+fn handleLibraryRequest(
+    model: *cerealgrain.native_ui.State,
+    ui: *const ProcessUiState,
+    pending: *?LibraryOpen,
+    request: library_ui.Request,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+) void {
+    const path, const frame: ?usize = switch (request) {
+        .trash => |path| {
+            model.trashScan(allocator, io, path, processingPreviewSize(ui)) catch |err| setProcessUiError(model, err);
+            return;
+        },
+        .copy_look => |ref| {
+            model.look_clipboard = libraryFrameLook(model, allocator, io, ref) catch |err| return setProcessUiError(model, err);
+            model.setStatus("Copied the frame's look");
+            return;
+        },
+        .paste_look => |ref| {
+            const look = model.look_clipboard orelse return model.setStatus("Copy a look first (Cmd+C)");
+            pasteLibraryLook(model, allocator, io, ref, look) catch |err| return setProcessUiError(model, err);
+            model.setStatus("Pasted the look");
+            return;
+        },
+        .open_frame => |open| .{ open.path, open.frame },
+        .framing => |framing| .{ framing, null },
+        // The main loop takes these itself.
+        .open_files, .open_folder, .open_scans, .export_all => return,
+    };
+    var open = LibraryOpen{ .frame = frame };
+    open.path_len = @min(path.len, open.path_buffer.len);
+    @memcpy(open.path_buffer[0..open.path_len], path[0..open.path_len]);
+    pending.* = open;
+    model.show(if (frame == null) .strip else .frame);
+}
+
+/// A frame's own look: from the model for the scan loaded, else its file.
+fn libraryFrameLook(model: *cerealgrain.native_ui.State, allocator: std.mem.Allocator, io: std.Io, ref: library_ui.FrameRef) !cerealgrain.processing.frame_adjust.Adjustments {
+    if (loadedLooksAre(model, ref.path)) return model.process_frame_adjustments[@min(ref.frame, model.process_frame_adjustments.len - 1)];
+    const looks = try cerealgrain.processing.frame_adjust.load(allocator, io, ref.path);
+    defer allocator.free(looks);
+    return if (ref.frame < looks.len) looks[ref.frame] else .{};
+}
+
+fn pasteLibraryLook(model: *cerealgrain.native_ui.State, allocator: std.mem.Allocator, io: std.Io, ref: library_ui.FrameRef, look: cerealgrain.processing.frame_adjust.Adjustments) !void {
+    if (loadedLooksAre(model, ref.path)) {
+        if (ref.frame >= model.process_frame_adjustments.len) return;
+        model.process_frame_adjustments[ref.frame] = look;
+        model.process_adjustments_dirty = true;
+        return;
+    }
+    const looks = try cerealgrain.processing.frame_adjust.load(allocator, io, ref.path);
+    defer allocator.free(looks);
+    const all = try allocator.alloc(cerealgrain.processing.frame_adjust.Adjustments, @max(looks.len, ref.frame + 1));
+    defer allocator.free(all);
+    @memset(all, .{});
+    @memcpy(all[0..looks.len], looks);
+    all[ref.frame] = look;
+    try cerealgrain.processing.frame_adjust.save(allocator, io, ref.path, all);
+}
+
+/// Whether the model holds the frames' looks of the scan at `path`.
+fn loadedLooksAre(model: *const cerealgrain.native_ui.State, path: []const u8) bool {
+    return std.mem.eql(u8, model.process_adjustments_path[0..model.process_adjustments_path_len], path);
+}
+
+/// Queues every positive of the Library for export with its look.
+fn exportAllPositives(model: *cerealgrain.native_ui.State, library: *library_ui.Library, worker: *PositiveExportWorker) void {
+    var buffer: [cerealgrain.processing.config.max_entries]cerealgrain.processing.config.Override = undefined;
+    const base = model.processing_config.overrides(&buffer);
+    var queued: usize = 0;
+    for (library.entries.items) |*entry| {
+        const options = cerealgrain.processing.workflow.positiveRenderOptions(null, base, entry.folder_look, entry.adjustments, 0, cerealgrain.codecs.sceneLinear(entry.path));
+        const output = library_ui.positiveOutputPath(std.heap.page_allocator, model, entry.path) catch continue;
+        defer std.heap.page_allocator.free(output);
+        worker.enqueue(entry.path, output, options, null) catch continue;
+        queued += 1;
+    }
+    var status_buffer: [64]u8 = undefined;
+    model.setStatus(std.fmt.bufPrint(&status_buffer, "Exporting {d} image{s}", .{ queued, if (queued == 1) "" else "s" }) catch "Exporting");
+}
+
+/// Loads the scan the Library opened once the worker is free, then (loading
+/// starts its looks from frame 1) shows the frame asked for.
+fn finishLibraryOpen(model: *cerealgrain.native_ui.State, process_worker: *ProcessWorker, preview_size: i64, pending: *?LibraryOpen) void {
+    const open = pending.* orelse return;
+    if (process_worker.isRunning() or model.processing.loading) return;
+    const current = model.currentProcessingImagePath();
+    const loaded = model.processing_preview != null and current != null and std.mem.eql(u8, current.?, open.path());
+    if (!loaded) {
+        for (model.processing_images.paths, 0..) |candidate, index| {
+            if (!std.mem.eql(u8, candidate, open.path())) continue;
+            const started = process_worker.startLoadIndex(model, index, preview_size) catch |err| blk: {
+                setProcessUiError(model, err);
+                break :blk false;
+            };
+            // A load from the cache finishes at once; else wait for it.
+            if (started and (process_worker.isRunning() or model.processing.loading)) return;
+            if (started) break;
+            pending.* = null;
+            return;
+        } else {
+            pending.* = null;
+            return;
+        }
+    }
+    if (open.frame) |frame| model.frame_view_index = frame;
+    pending.* = null;
+}
+
 fn drawFooterStatusBar(
     ctx: *c.struct_nk_context,
     model: *cerealgrain.native_ui.State,
     process_worker: *ProcessWorker,
     export_worker: *ProcessExportWorker,
 ) void {
+    _ = c.nk_style_push_vec2(ctx, &ctx.style.window.padding, chrome.barPadding());
+    defer _ = c.nk_style_pop_vec2(ctx);
     if (c.nk_begin(ctx, "Footer Status", footerBarRect(), footerBarFlags()) != 0) {
         var text_buffer: [1024]u8 = undefined;
         layoutRow(ctx, 24.0, 1);
@@ -3114,21 +3452,18 @@ fn footerStatusText(
     return switch (model.active_view) {
         .scan => scanFooterStatusText(buffer, model),
         .strip, .frame => processFooterStatusText(buffer, model, process_worker, export_worker),
-        .gallery => galleryFooterStatusText(buffer, model),
+        .library => if (model.status.len == 0) "Ready" else model.status,
+        .print => processFooterStatusText(buffer, model, process_worker, export_worker),
     };
 }
 
 fn scanFooterStatusText(buffer: []u8, model: *const cerealgrain.native_ui.State) []const u8 {
     const status = model.scanStatusDisplay();
-    if (model.scan_eta_seconds != null) return std.fmt.bufPrint(buffer, "Scan | {s}", .{status}) catch status;
+    if (model.scan_eta_seconds != null) return status;
     if (model.scanner_progress_percent) |percent| {
-        return std.fmt.bufPrint(
-            buffer,
-            "Scan | {s} | {d}%",
-            .{ status, percent },
-        ) catch status;
+        return std.fmt.bufPrint(buffer, "{s} | {d}%", .{ status, percent }) catch status;
     }
-    return std.fmt.bufPrint(buffer, "Scan | {s}", .{status}) catch status;
+    return status;
 }
 
 fn updateWindowTitle(window: *c.SDL_Window, model: *const cerealgrain.native_ui.State, shown_eta: *?u64) void {
@@ -3138,53 +3473,22 @@ fn updateWindowTitle(window: *c.SDL_Window, model: *const cerealgrain.native_ui.
     var eta_buffer: [32]u8 = undefined;
     var title_buffer: [64]u8 = undefined;
     const title = if (eta) |seconds| blk: {
-        const text = cerealgrain.native_ui.handleScanFormatEta(&eta_buffer, @floatFromInt(seconds)) catch break :blk "CerealGrain";
-        break :blk std.fmt.bufPrintZ(&title_buffer, "{s} — CerealGrain", .{text}) catch "CerealGrain";
-    } else "CerealGrain";
+        const text = cerealgrain.native_ui.handleScanFormatEta(&eta_buffer, @floatFromInt(seconds)) catch break :blk app_title;
+        break :blk std.fmt.bufPrintZ(&title_buffer, "{s} — " ++ app_title, .{text}) catch app_title;
+    } else app_title;
     _ = c.SDL_SetWindowTitle(window, title.ptr);
 }
 
+/// The footer in the views on a scan: the latest message alone. Which scan,
+/// its size, and its Dmin show where they belong (the top bar, the Strip
+/// view).
 fn processFooterStatusText(
     buffer: []u8,
     model: *cerealgrain.native_ui.State,
     process_worker: *ProcessWorker,
     export_worker: *ProcessExportWorker,
 ) []const u8 {
-    var primary_buffer: [448]u8 = undefined;
-    const primary = processFooterPrimaryStatus(&primary_buffer, model, process_worker, export_worker);
-    const nav = model.processingNavigationInfo();
-    const info = model.processingInfo();
-    const dmin = model.processDminDisplay();
-    if (nav.preview_ready) {
-        return std.fmt.bufPrint(
-            buffer,
-            "{s} | {s} | {d}/{d}: {s} | {d}x{d}px scale {d:.4} {s} | {s}",
-            .{
-                std.mem.span(model.active_view.titleZ()),
-                primary,
-                nav.image_idx + 1,
-                nav.image_count,
-                nav.filename,
-                info.full_width,
-                info.full_height,
-                info.preview_scale,
-                if (model.processing.has_ir) "RGB+IR" else "RGB",
-                dmin,
-            },
-        ) catch primary;
-    }
-    if (nav.image_count == 0) {
-        return std.fmt.bufPrint(
-            buffer,
-            "{s} | {s} | No scan TIFFs found | {s}",
-            .{ std.mem.span(model.active_view.titleZ()), primary, dmin },
-        ) catch primary;
-    }
-    return std.fmt.bufPrint(
-        buffer,
-        "{s} | {s} | {d}/{d}: {s} | Refresh to load preview | {s}",
-        .{ std.mem.span(model.active_view.titleZ()), primary, nav.image_idx + 1, nav.image_count, nav.filename, dmin },
-    ) catch primary;
+    return processFooterPrimaryStatus(buffer, model, process_worker, export_worker);
 }
 
 fn processFooterPrimaryStatus(
@@ -3208,53 +3512,21 @@ fn processFooterPrimaryStatus(
     return "Ready";
 }
 
-fn galleryFooterStatusText(buffer: []u8, model: *const cerealgrain.native_ui.State) []const u8 {
-    const info = model.galleryInfo();
-    const status = if (model.status.len == 0) "Ready" else model.status;
-    if (info.image_count == 0) {
-        return std.fmt.bufPrint(buffer, "Gallery | {s} | No exported frames", .{status}) catch status;
-    }
-    const active_index = if (info.active_index) |index| index + 1 else 0;
-    return std.fmt.bufPrint(
-        buffer,
-        "Gallery | {s} | {d}/{d}: {s}",
-        .{ status, active_index, info.image_count, info.filename },
-    ) catch status;
-}
-
 fn assertFooterStatusPolicy(process_worker: *ProcessWorker, export_worker: *ProcessExportWorker) !void {
     var buffer: [1024]u8 = undefined;
     var scan_model = cerealgrain.native_ui.State{};
     scan_model.scanner.scanning = true;
     scan_model.scanner_progress_percent = 42;
     const scan_text = footerStatusText(&buffer, &scan_model, process_worker, export_worker);
-    if (std.mem.indexOf(u8, scan_text, "Scan | Scanning... | 42%") == null) return error.FooterStatusPolicyMismatch;
+    if (std.mem.indexOf(u8, scan_text, "Scanning... | 42%") == null) return error.FooterStatusPolicyMismatch;
 
     var process_model = cerealgrain.native_ui.State{};
     process_model.show(.strip);
     process_model.setProcessingProgress("Processing 1 frame...");
     const process_text = footerStatusText(&buffer, &process_model, process_worker, export_worker);
-    if (std.mem.indexOf(u8, process_text, "Strip | Processing 1 frame... | No scan TIFFs found | Dmin: not set") == null) {
+    if (!std.mem.eql(u8, process_text, "Processing 1 frame...")) {
         return error.FooterStatusPolicyMismatch;
     }
-
-    var gallery_model = cerealgrain.native_ui.State{};
-    gallery_model.show(.gallery);
-    gallery_model.setStatus("No exports found");
-    const gallery_text = footerStatusText(&buffer, &gallery_model, process_worker, export_worker);
-    if (std.mem.indexOf(u8, gallery_text, "Gallery | No exports found | No exported frames") == null) {
-        return error.FooterStatusPolicyMismatch;
-    }
-}
-
-fn drawNavigation(ctx: *c.struct_nk_context, model: *cerealgrain.native_ui.State) void {
-    layoutRow(ctx, 28.0, 4);
-    if (chrome.optionClicked(ctx, "Scan", model.active_view == .scan)) model.show(.scan);
-    tooltip(ctx, "The whole strip: its frames, Dmin, dust removal, and export");
-    if (chrome.optionClicked(ctx, "Strip", model.active_view == .strip)) model.show(.strip);
-    tooltip(ctx, "One frame at a time: its exposure, colour, and contrast, previewed live");
-    if (chrome.optionClicked(ctx, "Frame", model.active_view == .frame)) model.show(.frame);
-    if (chrome.optionClicked(ctx, "Gallery", model.active_view == .gallery)) model.show(.gallery);
 }
 
 fn drawScanView(
@@ -3265,223 +3537,161 @@ fn drawScanView(
     preview: ?cerealgrain.native_ui_preview_worker.PreviewBuffer,
 ) void {
     const scanner_busy = model.scannerWorkActive();
-    if (model.scanner.connection == .error_state or model.scanner.connection == .disconnected) {
-        layoutRow(ctx, 30.0, 1);
-        tooltip(ctx, "Connect to the scanner again, for example after turning it on or quitting another program that held it");
-        if (c.nk_button_label(ctx, "Reconnect Scanner") != 0) model.requestReconnect();
-    }
-    if (model.scanner_capabilities) |caps| {
-        layoutRow(ctx, 20.0, 1);
-        c.nk_label(ctx, scannerNameZ(caps.model), c.NK_TEXT_LEFT);
-        if (!caps.tested()) {
-            layoutRow(ctx, 40.0, 1);
-            c.nk_label_wrap(ctx, "Not yet tested with CerealGrain: please report how it goes.");
-        }
-    }
+    const roll_open = rolls.isActive();
+
+    // The scanner: which, and whether it answers, on fixed rows; what went
+    // wrong last goes at the end of the panel, where it moves nothing.
+    layoutRow(ctx, 24.0, 1);
+    c.nk_label(ctx, "Scanner", c.NK_TEXT_LEFT);
+    layoutRow(ctx, 22.0, 1);
+    drawText(ctx, if (model.scanner_capabilities) |caps| std.mem.span(scannerNameZ(caps.model)) else "No scanner");
+    const scanner_ratios = [_]f32{ 0.64, 0.36 };
+    chrome.layoutRowRatios(ctx, 28.0, &scanner_ratios);
+    drawText(ctx, switch (model.scanner.connection) {
+        .connecting => "Connecting...",
+        .connected => "Ready",
+        .disconnected, .error_state => "Not connected",
+    });
+    const connected = model.scanner.connection == .connected or model.scanner.connection == .connecting;
+    if (connected) c.nk_widget_disable_begin(ctx);
+    tooltip(ctx, "After turning the scanner on, or quitting another program that held it");
+    if (c.nk_button_label(ctx, "Reconnect") != 0 and !connected) model.requestReconnect();
+    if (connected) c.nk_widget_disable_end(ctx);
+
+    // The roll session first: what most scanning is.
     rolls.draw(ctx, model, preview);
-    layoutRow(ctx, 28.0, 3);
-    if (scanner_busy) c.nk_widget_disable_begin(ctx);
-    if (c.nk_button_label(ctx, "Preview") != 0) {
-        _ = model.queuePreviewScan(roll_panel.preview_output);
-    }
-    if (scanner_busy) c.nk_widget_disable_end(ctx);
-    var autoselect = nkBool(model.scan_controls.autoselect);
-    if (c.nk_checkbox_label(ctx, "Auto-select", &autoselect) != 0) {
-        model.scan_controls.autoselect = autoselect != 0;
-    }
-    if (model.scanRestoreAutoAvailable()) {
+
+    // A single scan, or a strip by hand: preview, the film area, scan.
+    // Folded while a roll is open (Scan Strip does it all).
+    if (c.nk_tree_push_hashed(ctx, c.NK_TREE_TAB, "Preview and Scan", if (roll_open) c.NK_MINIMIZED else c.NK_MAXIMIZED, "scan-manual", 11, @intFromBool(roll_open)) != 0) {
+        defer c.nk_tree_pop(ctx);
+        layoutRow(ctx, 28.0, 3);
         if (scanner_busy) c.nk_widget_disable_begin(ctx);
-        if (c.nk_button_label(ctx, "Restore Auto") != 0 and !scanner_busy) {
-            _ = model.scan_controls.restoreAutoSelection();
-            model.setStatus("Auto-detected area restored");
+        tooltip(ctx, "A quick low-resolution scan of the whole glass, to choose the film area from");
+        if (c.nk_button_label(ctx, "Preview") != 0) {
+            _ = model.queuePreviewScan(roll_panel.preview_output);
         }
         if (scanner_busy) c.nk_widget_disable_end(ctx);
-    } else {
-        c.nk_label(ctx, "", c.NK_TEXT_LEFT);
-    }
-
-    // With a roll open, mode and resolution changes apply to its next strips.
-    const roll_open = rolls.isActive();
-    layoutRow(ctx, 24.0, 1);
-    c.nk_label(ctx, "Mode", c.NK_TEXT_LEFT);
-    layoutRow(ctx, 28.0, 3);
-    const infrared = model.scan_controls.choices.infrared;
-    if (!infrared) c.nk_widget_disable_begin(ctx);
-    if (chrome.optionClicked(ctx, "RGB + IR", model.scan_controls.mode == .rgb_ir)) model.scan_controls.setMode(.rgb_ir);
-    if (!infrared) c.nk_widget_disable_end(ctx);
-    if (chrome.optionClicked(ctx, "RGB", model.scan_controls.mode == .rgb)) model.scan_controls.setMode(.rgb);
-    if (!infrared) c.nk_widget_disable_begin(ctx);
-    if (chrome.optionClicked(ctx, "IR", model.scan_controls.mode == .ir)) model.scan_controls.setMode(.ir);
-    if (!infrared) c.nk_widget_disable_end(ctx);
-    if (!infrared) {
-        layoutRow(ctx, 40.0, 1);
-        c.nk_label_wrap(ctx, "This scanner has no infrared channel, so no dust removal.");
-    }
-
-    const dpis = model.scan_controls.validDpis(model.scan_controls.mode);
-    layoutRow(ctx, 24.0, 1);
-    c.nk_label(ctx, "DPI", c.NK_TEXT_LEFT);
-    layoutRow(ctx, 28.0, @as(c_int, @intCast(dpis.len)));
-    for (dpis) |dpi| {
-        if (chrome.optionClicked(ctx, std.mem.span(dpiLabelZ(dpi)), model.scan_controls.dpi == dpi)) {
-            model.scan_controls.setDpi(dpi);
+        var autoselect = nkBool(model.scan_controls.autoselect);
+        tooltip(ctx, "On each preview, with a margin");
+        if (c.nk_checkbox_label(ctx, "Select Film", &autoselect) != 0) {
+            model.scan_controls.autoselect = autoselect != 0;
+        }
+        if (model.scanRestoreAutoAvailable()) {
+            if (scanner_busy) c.nk_widget_disable_begin(ctx);
+            tooltip(ctx, "Select the film found on the preview again");
+            if (c.nk_button_label(ctx, "Reselect Film") != 0 and !scanner_busy) {
+                _ = model.scan_controls.restoreAutoSelection();
+                model.setStatus("Auto-detected area restored");
+            }
+            if (scanner_busy) c.nk_widget_disable_end(ctx);
+        } else {
+            c.nk_label(ctx, "", c.NK_TEXT_LEFT);
+        }
+        layoutRow(ctx, 30.0, 2);
+        if (!scanner_busy) {
+            tooltip(ctx, if (roll_open)
+                "Scan the selection as the roll's next strip, at the roll's settings and with its LUT, and export it in the background"
+            else
+                "Scan the selection at the settings below into a new TIFF");
+            if (c.nk_button_label(ctx, if (roll_open) "Scan Selection into Roll" else "Scan Selection") != 0) {
+                if (roll_open) {
+                    rolls.queueStrip(model, preview);
+                } else {
+                    model.syncScanCounter(io);
+                    _ = model.queueScanStart(roll_panel.cancel_file);
+                }
+            }
+        } else if (model.preview_requested and !rolls.stripInFlight()) {
+            // A plain preview cannot be stopped part way.
+            c.nk_label(ctx, "Previewing...", c.NK_TEXT_LEFT);
+        } else {
+            if (c.nk_button_label(ctx, "Cancel") != 0) model.requestScannerCancel();
+        }
+        var estimate_buffer: [192]u8 = undefined;
+        const estimate_text = cerealgrain.native_ui.formatScanSelectionEstimate(
+            &estimate_buffer,
+            model.scan_controls,
+            model.scanner.info(),
+        ) catch null;
+        if (estimate_text) |text| {
+            drawText(ctx, text);
+        } else {
+            c.nk_label(ctx, "No selection", c.NK_TEXT_LEFT);
         }
     }
 
-    if (roll_open) rolls.syncControls(model);
+    // What the scanner is asked for. With a roll open these are the roll's
+    // next strips' settings.
+    if (c.nk_tree_push_hashed(ctx, c.NK_TREE_TAB, "Scan Settings", if (roll_open) c.NK_MINIMIZED else c.NK_MAXIMIZED, "scan-settings", 13, @intFromBool(roll_open)) != 0) {
+        defer c.nk_tree_pop(ctx);
+        layoutRow(ctx, 24.0, 1);
+        tooltip(ctx, "IR finds dust and scratches, for removal");
+        c.nk_label(ctx, "Mode", c.NK_TEXT_LEFT);
+        layoutRow(ctx, 28.0, 3);
+        const infrared = model.scan_controls.choices.infrared;
+        // Greyed, not hidden, on a scanner without infrared.
+        if (!infrared) c.nk_widget_disable_begin(ctx);
+        tooltip(ctx, "Color, and an infrared pass that finds dust and scratches");
+        if (chrome.optionClicked(ctx, "Color + IR", model.scan_controls.mode == .rgb_ir)) model.scan_controls.setMode(.rgb_ir);
+        if (!infrared) c.nk_widget_disable_end(ctx);
+        if (chrome.optionClicked(ctx, "Color", model.scan_controls.mode == .rgb)) model.scan_controls.setMode(.rgb);
+        if (!infrared) c.nk_widget_disable_begin(ctx);
+        if (chrome.optionClicked(ctx, "IR only", model.scan_controls.mode == .ir)) model.scan_controls.setMode(.ir);
+        if (!infrared) c.nk_widget_disable_end(ctx);
 
-    layoutRow(ctx, 24.0, 1);
-    c.nk_label(ctx, "Exposure", c.NK_TEXT_LEFT);
-    layoutRow(ctx, 28.0, 2);
-    if (chrome.optionClicked(ctx, "Linear", model.scan_controls.exposure == .linear)) model.scan_controls.exposure = .linear;
-    if (chrome.optionClicked(ctx, "Affine", model.scan_controls.exposure == .affine)) model.scan_controls.exposure = .affine;
-
-    layoutRow(ctx, 30.0, 2);
-    if (!scanner_busy) {
-        if (c.nk_button_label(ctx, "Scan Selection") != 0) {
-            if (roll_open) {
-                rolls.queueStrip(model, preview);
-            } else {
-                model.syncScanCounter(io);
-                _ = model.queueScanStart(roll_panel.cancel_file);
+        const dpis = model.scan_controls.validDpis(model.scan_controls.mode);
+        layoutRow(ctx, 24.0, 1);
+        c.nk_label(ctx, "DPI", c.NK_TEXT_LEFT);
+        layoutRow(ctx, 28.0, @as(c_int, @intCast(dpis.len)));
+        for (dpis) |dpi| {
+            if (chrome.optionClicked(ctx, std.mem.span(dpiLabelZ(dpi)), model.scan_controls.dpi == dpi)) {
+                model.scan_controls.setDpi(dpi);
             }
         }
-    } else {
-        if (c.nk_button_label(ctx, "Cancel") != 0) model.requestScannerCancel();
-    }
-    var estimate_buffer: [192]u8 = undefined;
-    const estimate_text = cerealgrain.native_ui.formatScanSelectionEstimate(
-        &estimate_buffer,
-        model.scan_controls,
-        model.scanner.info(),
-    ) catch null;
-    if (estimate_text) |text| {
-        drawText(ctx, text);
-    } else {
-        c.nk_label(ctx, "No selection", c.NK_TEXT_LEFT);
-    }
-}
 
-fn drawGalleryView(
-    ctx: *c.struct_nk_context,
-    model: *cerealgrain.native_ui.State,
-    renderer: *c.SDL_Renderer,
-    thumbnails: *GalleryThumbnailCache,
-    confirmation: *GalleryConfirmation,
-    transform: *GalleryViewTransform,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-) void {
-    layoutRowRatios(ctx, 28.0, &navigation_ratios);
-    if (c.nk_button_label(ctx, "Refresh") != 0) {
-        _ = model.refreshGalleryFiles(allocator, io) catch |err| setGalleryUiError(model, err);
-    }
-    if (c.nk_button_label(ctx, "Prev") != 0) {
-        _ = model.switchPreviousGalleryImage() catch |err| setGalleryUiError(model, err);
-    }
-    if (c.nk_button_label(ctx, "Next") != 0) {
-        _ = model.switchNextGalleryImage() catch |err| setGalleryUiError(model, err);
-    }
-    tooltip(ctx, "Move this frame to the Trash, where it can be restored");
-    if (c.nk_button_label(ctx, "Trash") != 0) {
-        trashGalleryFile(model, transform, confirmation, allocator, io) catch |err| setGalleryUiError(model, err);
-    }
-    tooltip(ctx, "Delete this frame for good (asks first)");
-    if (c.nk_button_label(ctx, "Delete") != 0) {
-        requestGalleryConfirmation(model, confirmation, allocator) catch |err| setGalleryUiError(model, err);
-    }
-
-    const info = model.galleryInfo();
-    drawGalleryConfirmation(ctx, model, transform, confirmation, allocator, io);
-    layoutRow(ctx, 26.0, 1);
-    if (info.image_count == 0) {
-        c.nk_label(ctx, "No exported frames yet", c.NK_TEXT_LEFT);
-    } else {
-        drawText(ctx, info.filename);
-    }
-
-    thumbnails.sync(allocator, model.processing.output_dir, info.files) catch |err| {
-        setGalleryUiError(model, err);
-    };
-    layoutRowStatic(ctx, 76.0, 84, @intCast(@max(@as(usize, 1), @min(info.files.len, 5))));
-    for (info.files, 0..) |name, index| {
-        var selected = nkBool(info.active_index != null and info.active_index.? == index);
-        const selected_before = selected;
-        if (thumbnails.imageFor(renderer, allocator, model.processing.output_dir, name)) |image| {
-            _ = c.nk_selectable_image_text(ctx, image, name.ptr, @intCast(name.len), c.NK_TEXT_CENTERED, &selected);
-        } else |err| {
-            setGalleryUiError(model, err);
-            _ = c.nk_selectable_text(ctx, name.ptr, @intCast(name.len), c.NK_TEXT_LEFT, &selected);
-        }
-        if (selected != selected_before and selected != 0) {
-            _ = model.showGalleryImage(index) catch |err| setGalleryUiError(model, err);
+        if (c.nk_tree_push_hashed(ctx, c.NK_TREE_NODE, "Advanced", c.NK_MINIMIZED, "scan-advanced", 13, 0) != 0) {
+            defer c.nk_tree_pop(ctx);
+            layoutRow(ctx, 24.0, 1);
+            tooltip(ctx, "How the scan's per-channel curve stretches the film's range (macOS, 8-bit preview LUTs). Affine maps the film's densest part to black and its clearest to white; Linear only scales the clearest to white, keeping black at zero");
+            c.nk_label(ctx, "Tone curve", c.NK_TEXT_LEFT);
+            layoutRow(ctx, 28.0, 2);
+            if (chrome.optionClicked(ctx, "Linear", model.scan_controls.exposure == .linear)) model.scan_controls.exposure = .linear;
+            if (chrome.optionClicked(ctx, "Affine", model.scan_controls.exposure == .affine)) model.scan_controls.exposure = .affine;
         }
     }
-}
+    if (roll_open) rolls.syncControls(model);
 
-fn requestGalleryConfirmation(
-    model: *cerealgrain.native_ui.State,
-    confirmation: *GalleryConfirmation,
-    allocator: std.mem.Allocator,
-) !void {
-    const name = model.currentGalleryFileName() orelse {
-        model.setStatus("No exports found");
-        return error.NoGalleryFileSelected;
-    };
-    try confirmation.request(allocator, name);
-}
-
-fn trashGalleryFile(
-    model: *cerealgrain.native_ui.State,
-    transform: *GalleryViewTransform,
-    confirmation: *GalleryConfirmation,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-) !void {
-    confirmation.deinit(allocator);
-    var mutation = try model.trashCurrentGalleryFile(allocator, io);
-    mutation.deinit(allocator);
-    transform.requestFit();
-}
-
-fn drawGalleryConfirmation(
-    ctx: *c.struct_nk_context,
-    model: *cerealgrain.native_ui.State,
-    transform: *GalleryViewTransform,
-    confirmation: *GalleryConfirmation,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-) void {
-    const name = confirmation.name orelse return;
-    var message_buffer: [320]u8 = undefined;
-    const message = std.fmt.bufPrint(&message_buffer, "Delete {s} for good?", .{name}) catch "Delete for good?";
-    layoutRow(ctx, 24.0, 1);
-    drawText(ctx, message);
-    layoutRow(ctx, 28.0, 2);
-    if (c.nk_button_label(ctx, "Delete") != 0) {
-        executeGalleryConfirmation(model, transform, confirmation, allocator, io) catch |err| {
-            setGalleryUiError(model, err);
-            confirmation.deinit(allocator);
-        };
+    // Messages last: their coming and going moves nothing above.
+    if (model.scanner_capabilities) |caps| {
+        if (!caps.tested()) chrome.drawWrappedText(ctx, "This scanner is not yet tested with CerealGrain: please report how it goes.");
     }
-    if (c.nk_button_label(ctx, "Cancel") != 0) {
-        confirmation.deinit(allocator);
-        model.setStatus("Cancelled");
+    if (model.scanner.connection == .disconnected or model.scanner.connection == .error_state) {
+        if (model.scanner.scan_status.len != 0) chrome.drawWrappedText(ctx, model.scanner.scan_status);
+    } else if (model.last_scan_error.len != 0) {
+        chrome.drawWrappedText(ctx, model.last_scan_error);
     }
 }
 
-fn executeGalleryConfirmation(
-    model: *cerealgrain.native_ui.State,
-    transform: *GalleryViewTransform,
-    confirmation: *GalleryConfirmation,
-    allocator: std.mem.Allocator,
-    io: std.Io,
-) !void {
-    const name = confirmation.name orelse return error.NoGalleryConfirmation;
-    var mutation = try model.deleteGalleryFileByName(allocator, io, name);
-    mutation.deinit(allocator);
-    confirmation.deinit(allocator);
-    transform.requestFit();
+/// An empty Scan canvas offers the first step: a preview.
+fn drawScanCanvasPrompt(ctx: *c.struct_nk_context, renderer: *c.SDL_Renderer, model: *cerealgrain.native_ui.State) void {
+    const out = chrome.renderLogicalSize(renderer) orelse return;
+    const area = chrome.canvasArea(out.w, out.h);
+    const metrics = chrome.runtime_ui_config.metrics();
+    const w = metrics.row(220.0);
+    const h = metrics.row(48.0) + 2.0 * chrome.barPadding().y + 4.0;
+    const rect = c.nk_rect(@as(f32, @floatCast(area.x)) + (@as(f32, @floatFromInt(area.w)) - w) / 2.0, @as(f32, @floatCast(area.y)) + (@as(f32, @floatFromInt(area.h)) - h) / 2.0, w, h);
+    _ = c.nk_style_push_vec2(ctx, &ctx.style.window.padding, chrome.barPadding());
+    defer _ = c.nk_style_pop_vec2(ctx);
+    if (c.nk_begin(ctx, "Scan Prompt", rect, c.NK_WINDOW_NO_SCROLLBAR) != 0) {
+        const busy = model.scannerWorkActive();
+        layoutRow(ctx, 48.0, 1);
+        if (busy) c.nk_widget_disable_begin(ctx);
+        tooltip(ctx, "A quick scan of the whole glass, to choose the film from");
+        if (c.nk_button_label(ctx, if (busy) "Scanning..." else "Preview") != 0 and !busy) _ = model.queuePreviewScan(roll_panel.preview_output);
+        if (busy) c.nk_widget_disable_end(ctx);
+    }
+    c.nk_end(ctx);
 }
 
 fn requestProcessConfirmation(
@@ -3555,73 +3765,56 @@ fn drawProcessView(
     transform: *const cerealgrain.native_ui.ProcessViewTransform,
     rolls: *roll_panel.RollPanel,
 ) void {
-    const export_active = model.process_exporting or export_worker.isRunning();
+    const export_active = model.process_exporting or export_worker.isRunning() or (positive_exports != null and positive_exports.?.isBusy());
     const worker_active = process_worker.isRunning();
     const load_active = model.processing.loading;
     const controls_enabled = !export_active and !worker_active and !load_active;
-    layoutRow(ctx, 28.0, 1);
-    c.nk_label(ctx, "Images", c.NK_TEXT_LEFT);
-    layoutRowRatios(ctx, 28.0, &navigation_ratios);
-    if (!controls_enabled) {
-        c.nk_label(ctx, "Refresh", c.NK_TEXT_CENTERED);
-        c.nk_label(ctx, "Prev", c.NK_TEXT_CENTERED);
-        c.nk_label(ctx, "Next", c.NK_TEXT_CENTERED);
-        c.nk_label(ctx, "Trash", c.NK_TEXT_CENTERED);
-        c.nk_label(ctx, "Delete", c.NK_TEXT_CENTERED);
-    } else {
-        tooltip(ctx, "Rescan the scan folder for new images");
-        if (c.nk_button_label(ctx, "Refresh") != 0) {
+    const metrics = chrome.runtime_ui_config.metrics();
+    const item_height: c_int = @intFromFloat(metrics.row(24.0));
+    const pulldown_size = c.nk_vec2(metrics.row(240.0), metrics.row(300.0));
+    const field_ratios = [_]f32{ 0.3, 0.7 };
+
+    // The strip being framed, and the scans folder behind it, folded away.
+    const nav = model.processingNavigationInfo();
+    layoutRow(ctx, 24.0, 1);
+    c.nk_label(ctx, "Strip", c.NK_TEXT_LEFT);
+    layoutRow(ctx, 22.0, 1);
+    drawText(ctx, if (nav.image_count == 0) "No scans" else nav.filename);
+    if (c.nk_tree_push_hashed(ctx, c.NK_TREE_NODE, "Scans", c.NK_MINIMIZED, "strip-scans", 11, 0) != 0) {
+        defer c.nk_tree_pop(ctx);
+        layoutRowRatios(ctx, 28.0, &navigation_ratios);
+        if (!controls_enabled) c.nk_widget_disable_begin(ctx);
+        tooltip(ctx, "Look for new scans in the folder");
+        if (c.nk_button_label(ctx, "Refresh") != 0 and controls_enabled) {
             refreshAndLoadProcessingImage(model, process_worker, allocator, io, processingPreviewSize(ui)) catch |err| setProcessUiError(model, err);
         }
-        tooltip(ctx, "Previous image");
-        if (c.nk_button_label(ctx, "Prev") != 0) {
+        if (c.nk_button_label(ctx, "Prev") != 0 and controls_enabled) {
             startPreviousProcessingImage(model, process_worker, allocator, io, processingPreviewSize(ui)) catch |err| setProcessUiError(model, err);
         }
-        tooltip(ctx, "Next image");
-        if (c.nk_button_label(ctx, "Next") != 0) {
+        if (c.nk_button_label(ctx, "Next") != 0 and controls_enabled) {
             startNextProcessingImage(model, process_worker, allocator, io, processingPreviewSize(ui)) catch |err| setProcessUiError(model, err);
         }
-        tooltip(ctx, "Move the current scan to the Trash, where it can be restored");
-        if (c.nk_button_label(ctx, "Trash") != 0) {
+        tooltip(ctx, "It can be restored from the Trash");
+        if (c.nk_button_label(ctx, "Trash") != 0 and controls_enabled) {
             confirmation.deinit(allocator);
             _ = model.trashCurrentProcessingImage(allocator, io, processingPreviewSize(ui)) catch |err| setProcessUiError(model, err);
         }
-        tooltip(ctx, "Delete the current scan for good (asks first)");
-        if (c.nk_button_label(ctx, "Delete") != 0) {
+        tooltip(ctx, "For good; asks first");
+        if (c.nk_button_label(ctx, "Delete") != 0 and controls_enabled) {
             requestProcessConfirmation(model, confirmation, allocator) catch |err| setProcessUiError(model, err);
         }
+        if (!controls_enabled) c.nk_widget_disable_end(ctx);
+        drawProcessConfirmation(ctx, model, confirmation, allocator, io, processingPreviewSize(ui));
+        drawProcessImageSelector(ctx, model, process_worker, allocator, io, processingPreviewSize(ui), controls_enabled);
     }
-    drawProcessConfirmation(ctx, model, confirmation, allocator, io, processingPreviewSize(ui));
-
-    const nav = model.processingNavigationInfo();
-    var image_text_buffer: [256]u8 = undefined;
-    const image_text = if (nav.image_count == 0)
-        "No scan TIFFs found"
-    else
-        std.fmt.bufPrint(
-            &image_text_buffer,
-            "{d}/{d}: {s}",
-            .{ nav.image_idx + 1, nav.image_count, nav.filename },
-        ) catch nav.filename;
-    layoutRow(ctx, 24.0, 1);
-    drawText(ctx, image_text);
-    drawProcessImageSelector(ctx, model, process_worker, allocator, io, processingPreviewSize(ui), controls_enabled);
 
     if (load_active) c.nk_widget_disable_begin(ctx);
     defer if (load_active) c.nk_widget_disable_end(ctx);
 
     layoutRow(ctx, 24.0, 1);
-    c.nk_label(ctx, "Preview", c.NK_TEXT_LEFT);
-    layoutRow(ctx, 28.0, 2);
-    const old_preview_size = ui.preview_size;
-    tooltip(ctx, "Longest side of the preview image in pixels. Larger is sharper but slower to load and process");
-    c.nk_property_int(ctx, "Max px", 512, &ui.preview_size, 8192, 512, 256);
-    if (ui.preview_size != old_preview_size) {
-        queueProcessIntSetting(model, ui, "preview_size", ui.preview_size);
-    }
     var inverted = nkBool(model.processing_preview_inversion_enabled);
-    tooltip(ctx, "Show the live inverted positive instead of the plain negative");
-    if (c.nk_checkbox_label(ctx, "Inverted", &inverted) != 0) {
+    tooltip(ctx, "The inverted positive, live, instead of the negative");
+    if (c.nk_checkbox_label(ctx, "Show as Positive", &inverted) != 0) {
         const enabled = inverted != 0;
         model.setProcessingPreviewInversionEnabled(enabled);
         model.saveProcessingSettings(allocator, io, config_path, &.{
@@ -3629,101 +3822,93 @@ fn drawProcessView(
         }) catch |err| setProcessUiError(model, err);
     }
 
-    drawProcessSettingsControls(ctx, model, allocator, io, config_path, ui);
+    layoutRow(ctx, 24.0, 1);
+    c.nk_label(ctx, "Film", c.NK_TEXT_LEFT);
+    drawProcessStockControls(ctx, model, allocator, io, config_path, item_height, pulldown_size);
 
     layoutRow(ctx, 24.0, 1);
-    c.nk_label(ctx, "Detect", c.NK_TEXT_LEFT);
-    layoutRow(ctx, 24.0, 1);
-    c.nk_label(ctx, "Aspect", c.NK_TEXT_LEFT);
-    layoutRow(ctx, 24.0, 3);
-    for (process_aspect_options, 0..) |option, index| {
-        if (chrome.optionClicked(ctx, option.label, ui.aspect_index == index)) {
-            ui.aspect_index = index;
-            saveProcessStringSetting(model, allocator, io, config_path, "aspect", option.value) catch |err| setProcessUiError(model, err);
-        }
+    c.nk_label(ctx, "Frames", c.NK_TEXT_LEFT);
+    layoutRowRatios(ctx, 28.0, &field_ratios);
+    c.nk_label(ctx, "Format", c.NK_TEXT_LEFT);
+    ui.format_index = @intCast(c.nk_combo(ctx, &process_format_labels, process_format_labels.len, @intCast(ui.format_index), item_height, pulldown_size));
+    layoutRow(ctx, 30.0, 2);
+    if (worker_active) c.nk_widget_disable_begin(ctx);
+    tooltip(ctx, "Finds the frames for the format, and the film base between them");
+    if (c.nk_button_label(ctx, "Detect Frames") != 0 and !worker_active) {
+        startProcessAutoDetect(model, process_worker, config_path, ui) catch |err| setProcessUiError(model, err);
     }
-    layoutRow(ctx, 28.0, @intCast(process_format_labels.len));
-    for (process_format_labels, 0..) |label, index| {
-        tooltip(ctx, "Film format for auto-detection");
-        if (chrome.optionClicked(ctx, std.mem.span(label), ui.format_index == index)) {
-            ui.format_index = index;
-        }
+    if (worker_active) c.nk_widget_disable_end(ctx);
+    tooltip(ctx, "Then drag it into place on the strip");
+    if (c.nk_button_label(ctx, "Add Frame") != 0) {
+        addProcessSelectionFromUi(model, ui, transform) catch |err| setProcessUiError(model, err);
     }
+    layoutRow(ctx, 30.0, 2);
+    if (c.nk_button_label(ctx, "Clear Frames") != 0) {
+        model.clearProcessingSelections();
+        model.setStatus("Frames cleared");
+    }
+    drawProcessUndo(ctx, model);
     layoutRow(ctx, 24.0, 1);
-    tooltip(ctx, "Trim auto-detected frames to the format's exact aspect ratio (2:3 for 35mm), for prints. Off keeps the frame each camera actually exposed. Roll exports follow it too");
+    tooltip(ctx, "Trims detected frames to the format's exact shape (2:3 for 35mm); off keeps what the camera exposed. Roll exports follow it");
     var exact_aspect = nkBool(ui.exact_aspect);
     if (c.nk_checkbox_label(ctx, "Exact aspect (for prints)", &exact_aspect) != 0) {
         ui.exact_aspect = exact_aspect != 0;
         const updates = [_]cerealgrain.processing.config.Override{.{ .name = "exact_aspect", .value = .{ .boolean = ui.exact_aspect } }};
         model.saveProcessingSettings(allocator, io, config_path, &updates) catch |err| setProcessUiError(model, err);
     }
+    drawProcessSelectionControls(ctx, model, ui);
+    if (c.nk_tree_push_hashed(ctx, c.NK_TREE_NODE, "Advanced", c.NK_MINIMIZED, "frames-advanced", 15, 0) != 0) {
+        defer c.nk_tree_pop(ctx);
+        layoutRow(ctx, 24.0, 1);
+        tooltip(ctx, "The frames' shape, overriding the format's");
+        c.nk_label(ctx, "Aspect", c.NK_TEXT_LEFT);
+        layoutRow(ctx, 24.0, 3);
+        for (process_aspect_options, 0..) |option, index| {
+            if (chrome.optionClicked(ctx, option.label, ui.aspect_index == index)) {
+                ui.aspect_index = index;
+                saveProcessStringSetting(model, allocator, io, config_path, "aspect", option.value) catch |err| setProcessUiError(model, err);
+            }
+        }
+        const old_scale = ui.scale_percent;
+        layoutRow(ctx, 28.0, 2);
+        tooltip(ctx, "How many to detect; 0 lets detection decide");
+        c.nk_property_int(ctx, "Frames", 0, &ui.n_frames, 12, 1, 1);
+        tooltip(ctx, "Grows (positive) or shrinks every frame about its centre, by up to 1%, keeping hand edits");
+        c.nk_property_float(ctx, "Margin %", -1.0, &ui.scale_percent, 1.0, 0.1, 0.05);
+        if (old_scale != ui.scale_percent) {
+            model.rescaleProcessSelections(@floatCast(old_scale), @floatCast(ui.scale_percent));
+        }
+        layoutRow(ctx, 28.0, 1);
+        tooltip(ctx, "To the terminal, or the app's logs folder, for checking frame detection");
+        if (c.nk_button_label(ctx, "Write Frame Positions to Log") != 0) {
+            model.dumpProcessSelections() catch |err| setProcessUiError(model, err);
+        }
+    }
+
     layoutRow(ctx, 24.0, 1);
-    tooltip(ctx, "Scans with IR: where the IR shows Newton's rings that also show in colour, exports subtract them. The rest of each frame is left alone, and frames with rings are still named for a rescan. Roll exports follow it too");
-    var reduce_rings = nkBool(ui.reduce_newton_rings);
-    if (c.nk_checkbox_label(ctx, "Reduce Newton's rings", &reduce_rings) != 0) {
-        ui.reduce_newton_rings = reduce_rings != 0;
-        const updates = [_]cerealgrain.processing.config.Override{.{ .name = "reduce_newton_rings", .value = .{ .boolean = ui.reduce_newton_rings } }};
-        model.saveProcessingSettings(allocator, io, config_path, &updates) catch |err| setProcessUiError(model, err);
-    }
-    const old_scale = ui.scale_percent;
-    layoutRow(ctx, 28.0, 2);
-    tooltip(ctx, "Number of frames to detect. 0 lets auto-detection decide");
-    c.nk_property_int(ctx, "Frames", 0, &ui.n_frames, 12, 1, 1);
-    tooltip(ctx, "Scale adjustment for auto-detected frames. Positive grows frames, negative shrinks them");
-    c.nk_property_float(ctx, "Scale %", -1.0, &ui.scale_percent, 1.0, 0.1, 0.05);
-    if (old_scale != ui.scale_percent) {
-        model.rescaleProcessAutoSelections(@floatCast(ui.scale_percent));
-    }
-    layoutRow(ctx, 28.0, 4);
-    tooltip(ctx, "Automatically detect frame positions based on the film format");
-    if (worker_active) {
-        c.nk_label(ctx, "Auto Detect", c.NK_TEXT_CENTERED);
-    } else if (c.nk_button_label(ctx, "Auto Detect") != 0) {
-        startProcessAutoDetect(model, process_worker, config_path, ui) catch |err| setProcessUiError(model, err);
-    }
-    tooltip(ctx, "Remove all frame selections");
-    if (c.nk_button_label(ctx, "Clear") != 0) {
-        model.clearProcessingSelections();
-        model.setStatus("Selections cleared");
-    }
-    tooltip(ctx, "Measure the film base color (Dmin) from the rebate box, used to remove the orange mask");
-    if (worker_active) {
-        c.nk_label(ctx, "Dmin", c.NK_TEXT_CENTERED);
-    } else if (c.nk_button_label(ctx, "Dmin") != 0) {
-        startProcessRebate(model, process_worker, config_path) catch |err| setProcessUiError(model, err);
-    }
-    tooltip(ctx, "Print the current selections to the terminal as ground truth");
-    if (c.nk_button_label(ctx, "Dump") != 0) {
-        model.dumpProcessSelections() catch |err| setProcessUiError(model, err);
-    }
-    layoutRow(ctx, 28.0, 2);
-    if (c.nk_button_label(ctx, "+ New selection") != 0) {
-        addProcessSelectionFromUi(model, ui, transform) catch |err| setProcessUiError(model, err);
-    }
-    tooltip(ctx, "Select an area of unexposed film (the orange strip between frames or at the edge of the strip) to calibrate base color removal");
-    if (c.nk_button_label(ctx, "Set rebate") != 0) {
+    tooltip(ctx, "Unexposed film, whose colour (Dmin, the orange mask) inversion takes out");
+    c.nk_label(ctx, "Film Base", c.NK_TEXT_LEFT);
+    layoutRow(ctx, 30.0, 2);
+    tooltip(ctx, "Drag over unexposed film: between frames or at the strip's end");
+    if (c.nk_button_label(ctx, "Mark Film Base") != 0) {
         interaction.pending_draw = .rebate;
         interaction.rebate_active = true;
         model.process_active_selection = null;
-        model.setStatus("Click and drag over unexposed film edge");
+        model.setStatus("Drag over unexposed film (Esc cancels)");
     }
-
-    var selection_text_buffer: [128]u8 = undefined;
-    const selection_text = std.fmt.bufPrint(
-        &selection_text_buffer,
-        "{d} frame selection{s}",
-        .{ model.process_selection_count, if (model.process_selection_count == 1) "" else "s" },
-    ) catch "Selections";
+    if (worker_active) c.nk_widget_disable_begin(ctx);
+    tooltip(ctx, "Its colour, from the area marked");
+    if (c.nk_button_label(ctx, "Measure") != 0 and !worker_active) {
+        startProcessRebate(model, process_worker, config_path) catch |err| setProcessUiError(model, err);
+    }
+    if (worker_active) c.nk_widget_disable_end(ctx);
     layoutRow(ctx, 22.0, 1);
-    drawText(ctx, selection_text);
-    drawProcessUndo(ctx, model);
-    drawProcessSelectionControls(ctx, model, ui);
+    drawText(ctx, model.processDminDisplay());
+
+    drawProcessSettingsControls(ctx, model, allocator, io, config_path, ui);
 
     syncProcessExportBasename(ui, model);
     layoutRow(ctx, 24.0, 1);
-    // The print pulldowns' help: a tooltip on a pulldown itself stops it
-    // opening, since Nuklear opens a combo only while no other popup is.
-    tooltip(ctx, "Print copy: also write an 8-bit sRGB JPEG of each frame scaled to fit the print size, uncropped, next to the full-resolution TIFF; roll exports follow it too. Print dpi: labs print at 300 dpi, Epson printers at 360, or 720 at their finest. Never upscales: a frame too small for the size keeps its pixels at a lower dpi");
     c.nk_label(ctx, "Export", c.NK_TEXT_LEFT);
     drawProcessPrintControls(ctx, model, allocator, io, config_path, ui);
     // A strip of the open roll exports through the roll: its names, and the
@@ -3731,29 +3916,25 @@ fn drawProcessView(
     const image_path = model.currentProcessingImagePathForWorker();
     if (if (image_path) |path| rolls.stripNumberOf(path) else null) |strip_number| {
         var name_buffer: [96]u8 = undefined;
-        var what_buffer: [320]u8 = undefined;
-        chrome.drawWrappedText(ctx, std.fmt.bufPrint(&what_buffer, "Each frame is written at full resolution as a 16-bit TIFF, {s}_NN.tif. With a print size chosen above, each also gets an 8-bit JPEG copy sized for that print, beside it.", .{rolls.stripExportName(&name_buffer, strip_number)}) catch "");
-        drawExportFolder(ctx, model, io, rolls.framesDir() orelse model.processing.output_dir);
-        const note = if (model.process_saved_framing != null)
-            "Your frames for this strip are saved. Export Strip Frames re-exports them, replacing the strip's earlier files."
-        else
-            "Edits save automatically. Export Strip Frames re-exports this strip, replacing its earlier files.";
-        chrome.drawWrappedText(ctx, note);
-        layoutRow(ctx, 30.0, 1);
-        if (export_active) {
-            c.nk_label(ctx, "Exporting...", c.NK_TEXT_LEFT);
-        } else if (c.nk_button_label(ctx, "Export Strip Frames") != 0) {
+        var what_buffer: [160]u8 = undefined;
+        layoutRowRatios(ctx, 22.0, &field_ratios);
+        c.nk_label(ctx, "Files", c.NK_TEXT_LEFT);
+        drawText(ctx, std.fmt.bufPrint(&what_buffer, "{s}_NN.tif", .{rolls.stripExportName(&name_buffer, strip_number)}) catch "");
+        layoutRow(ctx, 30.0, 2);
+        if (export_active) c.nk_widget_disable_begin(ctx);
+        tooltip(ctx, "Replaces the strip's earlier files; frame edits save as you make them");
+        if (c.nk_button_label(ctx, if (export_active) "Exporting..." else "Export Strip") != 0 and !export_active) {
             // The roll export reads the frames' looks from disk.
             model.saveFrameAdjustments(allocator, io) catch |err| setProcessUiError(model, err);
             rolls.exportFramedStrip(model, image_path.?) catch |err| setProcessUiError(model, err);
         }
+        if (export_active) c.nk_widget_disable_end(ctx);
+        drawExportFolder(ctx, model, io, rolls.framesDir() orelse model.processing.output_dir);
         return;
     }
-    chrome.drawWrappedText(ctx, "Each frame is written at full resolution as a 16-bit TIFF, one for each kind ticked below. With a print size chosen above, each positive also gets an 8-bit JPEG copy sized for that print, beside it.");
-    drawExportFolder(ctx, model, io, model.processing.output_dir);
-    layoutRow(ctx, 22.0, 1);
-    c.nk_label(ctx, "File name (frames add _01, _02, ...):", c.NK_TEXT_LEFT);
-    layoutRow(ctx, 28.0, 1);
+    layoutRowRatios(ctx, 28.0, &field_ratios);
+    tooltip(ctx, "Frames add _01, _02, ...");
+    c.nk_label(ctx, "Name", c.NK_TEXT_LEFT);
     _ = c.nk_edit_string(
         ctx,
         c.NK_EDIT_FIELD,
@@ -3762,16 +3943,20 @@ fn drawProcessView(
         @intCast(ui.export_basename_buffer.len),
         c.nk_filter_default,
     );
-    layoutRow(ctx, 28.0, 3);
-    drawProcessExportVariant(ctx, model, allocator, io, config_path, "IR neg", "export_ir_neg", &ui.export_ir_neg, "The negative with dust and scratches removed (IR cleaning), not inverted: <name>_NN_ir.tif");
-    drawProcessExportVariant(ctx, model, allocator, io, config_path, "IR inv", "export_ir_inv", &ui.export_ir_inv, "The positive, with IR cleaning and color inversion: <name>_NN.tif");
-    drawProcessExportVariant(ctx, model, allocator, io, config_path, "Inv only", "export_inv_only", &ui.export_inv_only, "The positive without IR cleaning: <name>_NN_inv.tif");
-    layoutRow(ctx, 30.0, 1);
-    if (export_active) {
-        c.nk_label(ctx, "Exporting...", c.NK_TEXT_LEFT);
-    } else if (c.nk_button_label(ctx, "Export Selected") != 0) {
+    layoutRow(ctx, 24.0, 1);
+    drawProcessExportVariant(ctx, model, allocator, io, config_path, "Positive", "export_ir_inv", &ui.export_ir_inv, "Inverted, with dust and scratches removed (IR): <name>_NN.tif");
+    layoutRow(ctx, 24.0, 1);
+    drawProcessExportVariant(ctx, model, allocator, io, config_path, "Positive without dust removal", "export_inv_only", &ui.export_inv_only, "<name>_NN_inv.tif");
+    layoutRow(ctx, 24.0, 1);
+    drawProcessExportVariant(ctx, model, allocator, io, config_path, "Negative with dust removed", "export_ir_neg", &ui.export_ir_neg, "Not inverted: <name>_NN_ir.tif");
+    layoutRow(ctx, 30.0, 2);
+    if (export_active) c.nk_widget_disable_begin(ctx);
+    tooltip(ctx, "Every frame, at full resolution, 16-bit");
+    if (c.nk_button_label(ctx, if (export_active) "Exporting..." else "Export Frames") != 0 and !export_active) {
         runProcessExport(model, export_worker, ui) catch |err| setProcessUiError(model, err);
     }
+    if (export_active) c.nk_widget_disable_end(ctx);
+    drawExportFolder(ctx, model, io, model.processing.output_dir);
 }
 
 fn drawProcessImageSelector(
@@ -3818,11 +4003,11 @@ fn drawProcessImageSelector(
 }
 
 fn drawProcessUndo(ctx: *c.struct_nk_context, model: *cerealgrain.native_ui.State) void {
+    // In the row its caller began.
     const can_undo = model.canUndoProcessSelections();
-    layoutRow(ctx, 28.0, 1);
     if (!can_undo) c.nk_widget_disable_begin(ctx);
-    tooltip(ctx, "Restore the frames from before the last change or auto-detect (Cmd+Z)");
-    if (c.nk_button_label(ctx, if (can_undo) "Undo Frames" else "Undo Frames (nothing to undo yet)") != 0 and can_undo) {
+    tooltip(ctx, "The last change to the frames, or detection (Cmd+Z)");
+    if (c.nk_button_label(ctx, "Undo") != 0 and can_undo) {
         _ = model.undoProcessSelections();
     }
     if (!can_undo) c.nk_widget_disable_end(ctx);
@@ -3835,39 +4020,30 @@ fn drawProcessSelectionControls(
 ) void {
     if (model.process_selection_count == 0) return;
 
+    const ratios = [_]f32{ 0.4, 0.3, 0.3 };
     var index: usize = 0;
     while (index < model.process_selection_count) : (index += 1) {
         var label_buffer: [48]u8 = undefined;
         const selection = model.process_selections[index];
         const active = if (model.process_active_selection) |active_index| active_index == index else false;
-        const label = std.fmt.bufPrint(
-            &label_buffer,
-            "#{d}: {d}x{d}",
-            .{
-                index + 1,
-                @as(i64, @intFromFloat(@round(selection.w / @max(model.processing.preview_scale, 0.000001)))),
-                @as(i64, @intFromFloat(@round(selection.h / @max(model.processing.preview_scale, 0.000001)))),
-            },
-        ) catch "#";
-        layoutRow(ctx, 24.0, 3);
+        const label = std.fmt.bufPrint(&label_buffer, "Frame {d}", .{index + 1}) catch "Frame";
+        layoutRowRatios(ctx, 26.0, &ratios);
         var selected = nkBool(active);
         if (c.nk_selectable_text(ctx, label.ptr, @intCast(label.len), c.NK_TEXT_LEFT, &selected) != 0) {
             model.process_active_selection = index;
         }
+        var rotate_buffer: [24]u8 = undefined;
+        const rotate_label = std.fmt.bufPrintZ(&rotate_buffer, "Turn {d}°", .{@mod(selection.rotation, 360)}) catch "Turn";
+        tooltip(ctx, "A quarter turn clockwise each click: how the frame comes out upright");
+        if (c.nk_button_label(ctx, rotate_label.ptr) != 0) {
+            const rotation = @mod(selection.rotation + 90, 360);
+            model.process_selections[index].rotation = rotation;
+            ui.last_rotation = rotation;
+        }
         if (c.nk_button_label(ctx, "Delete") != 0) {
             _ = model.removeProcessSelection(index);
-            model.setStatus("Selection removed");
+            model.setStatus("Frame removed");
             break;
-        }
-        c.nk_label(ctx, "Rotate", c.NK_TEXT_LEFT);
-        layoutRow(ctx, 24.0, 4);
-        const rotations = [_]i32{ 0, 90, 180, 270 };
-        const labels = [_][*:0]const u8{ "0", "90", "180", "270" };
-        for (rotations, labels) |rotation, rotation_label| {
-            if (chrome.optionClicked(ctx, std.mem.span(rotation_label), selection.rotation == rotation)) {
-                model.process_selections[index].rotation = rotation;
-                ui.last_rotation = rotation;
-            }
         }
     }
 }
@@ -3881,18 +4057,31 @@ fn drawProcessSettingsControls(
     ui: *ProcessUiState,
 ) void {
     layoutRow(ctx, 24.0, 1);
-    c.nk_label(ctx, "Film Stock", c.NK_TEXT_LEFT);
-    drawProcessStockControls(ctx, model, allocator, io, config_path, ui);
-
+    tooltip(ctx, "From the scan's infrared (IR) pass; the Positive export removes it");
+    c.nk_label(ctx, "Dust Removal", c.NK_TEXT_LEFT);
     layoutRow(ctx, 24.0, 1);
-    c.nk_label(ctx, "Dust & Scratch", c.NK_TEXT_LEFT);
-    drawFloatSetting(ctx, model, ui, "IR thresh", "ir_threshold", &ui.ir_threshold, 0.02, 0.50, 0.01, "How far below the local background a pixel must be to count as a defect. Lower values detect fainter dust but may flag film grain. Higher values only catch obvious defects");
-    drawFloatSetting(ctx, model, ui, "Hair sens", "ir_hair_sensitivity", &ui.ir_hair_sensitivity, 0.02, 0.30, 0.01, "Meijering ridge filter threshold for detecting thin linear features like hairs and scratches. Lower values catch finer or fainter hairs but may produce false positives on textured areas");
-    drawIntSetting(ctx, model, ui, "Dilate", "ir_dilate_radius", &ui.ir_dilate_radius, 0, 10, 1, "Expand detected defect regions by this many pixels, so the inpainter covers the full extent of each defect including soft edges");
-    drawIntSetting(ctx, model, ui, "Close", "ir_close_radius", &ui.ir_close_radius, 0, 15, 1, "Morphological close radius. Fills small gaps within partially detected large defects, joining nearby detected regions into a single defect");
-    drawIntSetting(ctx, model, ui, "Min area", "ir_min_area", &ui.ir_min_area, 1, 20, 1, "Detected regions smaller than this many pixels are discarded as noise. Increase to ignore tiny specks, decrease to catch very small dust");
-    drawFloatSetting(ctx, model, ui, "Max cov", "ir_max_coverage", &ui.ir_max_coverage, 0.005, 0.10, 0.005, "Safety limit: if more than this fraction of the image is flagged as defects, detection is assumed to be wrong and no cleaning is done. Prevents damaging the image when thresholds are too aggressive");
-    drawIntSetting(ctx, model, ui, "Padding", "inpaint_padding", &ui.inpaint_padding, 4, 48, 2, "How many pixels of clean context to include around each defect when inpainting. More padding gives better reconstruction but is slower for large defects");
+    tooltip(ctx, "Where the IR shows Newton's rings that also show in colour, exports take them out; frames with rings are still named for a rescan. Roll exports follow it");
+    var reduce_rings = nkBool(ui.reduce_newton_rings);
+    if (c.nk_checkbox_label(ctx, "Reduce Newton's rings", &reduce_rings) != 0) {
+        ui.reduce_newton_rings = reduce_rings != 0;
+        const updates = [_]cerealgrain.processing.config.Override{.{ .name = "reduce_newton_rings", .value = .{ .boolean = ui.reduce_newton_rings } }};
+        model.saveProcessingSettings(allocator, io, config_path, &updates) catch |err| setProcessUiError(model, err);
+    }
+    if (c.nk_tree_push_hashed(ctx, c.NK_TREE_NODE, "Advanced", c.NK_MINIMIZED, "dust-advanced", 13, 0) != 0) {
+        defer c.nk_tree_pop(ctx);
+        drawFloatSetting(ctx, model, ui, "IR threshold", "ir_threshold", &ui.ir_threshold, 0.02, 0.50, 0.01, "How far below the local background a pixel must be to count as a defect. Lower values detect fainter dust but may flag film grain. Higher values only catch obvious defects");
+        drawFloatSetting(ctx, model, ui, "Hair sensitivity", "ir_hair_sensitivity", &ui.ir_hair_sensitivity, 0.02, 0.30, 0.01, "Meijering ridge filter threshold for detecting thin linear features like hairs and scratches. Lower values catch finer or fainter hairs but may produce false positives on textured areas");
+        drawIntSetting(ctx, model, ui, "Grow", "ir_dilate_radius", &ui.ir_dilate_radius, 0, 10, 1, "Expand detected defect regions by this many pixels, so the inpainter covers the full extent of each defect including soft edges");
+        drawIntSetting(ctx, model, ui, "Join gaps", "ir_close_radius", &ui.ir_close_radius, 0, 15, 1, "Morphological close radius. Fills small gaps within partially detected large defects, joining nearby detected regions into a single defect");
+        drawIntSetting(ctx, model, ui, "Smallest", "ir_min_area", &ui.ir_min_area, 1, 20, 1, "Detected regions smaller than this many pixels are discarded as noise. Increase to ignore tiny specks, decrease to catch very small dust");
+        drawFloatSetting(ctx, model, ui, "Most of frame", "ir_max_coverage", &ui.ir_max_coverage, 0.005, 0.10, 0.005, "Safety limit: if more than this fraction of the image is flagged as defects, detection is assumed to be wrong and no cleaning is done. Prevents damaging the image when thresholds are too aggressive");
+        drawIntSetting(ctx, model, ui, "Fill context", "inpaint_padding", &ui.inpaint_padding, 4, 48, 2, "How many pixels of clean context to include around each defect when inpainting. More padding gives better reconstruction but is slower for large defects");
+        layoutRow(ctx, 28.0, 1);
+        const old_preview_size = ui.preview_size;
+        tooltip(ctx, "The preview's longest side in pixels: larger is sharper but slower");
+        c.nk_property_int(ctx, "Preview px", 512, &ui.preview_size, 8192, 512, 256);
+        if (ui.preview_size != old_preview_size) queueProcessIntSetting(model, ui, "preview_size", ui.preview_size);
+    }
     if (processSettingsCommitReady(ctx)) {
         commitPendingProcessSettings(model, allocator, io, config_path, ui) catch |err| setProcessUiError(model, err);
     }
@@ -3904,22 +4093,34 @@ fn drawProcessStockControls(
     allocator: std.mem.Allocator,
     io: std.Io,
     config_path: []const u8,
-    ui: *ProcessUiState,
+    item_height: c_int,
+    pulldown_size: c.struct_nk_vec2,
 ) void {
     var stock_buffer: [16]cerealgrain.native_ui.ProcessStockChoice = undefined;
     const info = model.processingStocksInfo(&stock_buffer) catch return;
     const active = info.active orelse "";
-    layoutRow(ctx, 24.0, 1);
-    if (chrome.optionClicked(ctx, "(none)", active.len == 0)) {
-        selectProcessStock(model, allocator, io, config_path, ui, "") catch |err| setProcessUiError(model, err);
+    const field_ratios = [_]f32{ 0.3, 0.7 };
+    var label_buffers: [17][64:0]u8 = undefined;
+    var labels: [17][*:0]const u8 = undefined;
+    labels[0] = "None";
+    var selected: c_int = 0;
+    const count = @min(info.stocks.len, labels.len - 1);
+    for (info.stocks[0..count], 1..) |stock, index| {
+        const text = roll_panel.stockLabel(label_buffers[index][0..63], stock.name);
+        label_buffers[index][text.len] = 0;
+        labels[index] = label_buffers[index][0..text.len :0].ptr;
+        if (std.mem.eql(u8, active, stock.name)) selected = @intCast(index);
     }
-    for (info.stocks) |stock| {
-        layoutRow(ctx, 24.0, 1);
-        const selected = std.mem.eql(u8, active, stock.name);
-        tooltip(ctx, if (stock.description.len != 0) stock.description else stock.name);
-        if (chrome.optionClicked(ctx, stock.name, selected)) {
-            selectProcessStock(model, allocator, io, config_path, ui, stock.name) catch |err| setProcessUiError(model, err);
-        }
+    layoutRowRatios(ctx, 28.0, &field_ratios);
+    c.nk_label(ctx, "Stock", c.NK_TEXT_LEFT);
+    // An open roll fixes the stock: its strips were scanned on one film.
+    const fixed = model.stock_override != null;
+    if (fixed) c.nk_widget_disable_begin(ctx);
+    const chosen = c.nk_combo(ctx, &labels, @intCast(count + 1), selected, item_height, pulldown_size);
+    if (fixed) c.nk_widget_disable_end(ctx);
+    if (!fixed and chosen != selected) {
+        const name = if (chosen == 0) "" else info.stocks[@intCast(chosen - 1)].name;
+        selectProcessStock(model, allocator, io, config_path, name) catch |err| setProcessUiError(model, err);
     }
 }
 
@@ -4103,7 +4304,6 @@ fn selectProcessStock(
     allocator: std.mem.Allocator,
     io: std.Io,
     config_path: []const u8,
-    ui: *ProcessUiState,
     stock: []const u8,
 ) !void {
     const fixed = try cerealgrain.processing.config.FixedString.from(stock);
@@ -4114,10 +4314,8 @@ fn selectProcessStock(
         try model.saveProcessingSettings(allocator, io, config_path, &updates);
         return;
     }
-    ui.export_ir_inv = true;
     const updates = [_]cerealgrain.processing.config.Override{
         .{ .name = "stock", .value = .{ .string = fixed } },
-        .{ .name = "export_ir_inv", .value = .{ .boolean = true } },
     };
     try model.saveProcessingSettings(allocator, io, config_path, &updates);
 }
@@ -4131,23 +4329,132 @@ fn drawFrameView(
     config_path: []const u8,
     ui: *const ProcessUiState,
     export_worker: *ProcessExportWorker,
+    printer: *print_panel_ui.PrintPanel,
+    rolls: *roll_panel.RollPanel,
+) void {
+    const export_active = model.process_exporting or export_worker.isRunning() or (positive_exports != null and positive_exports.?.isBusy());
+    const folder_label: [*:0]const u8 = if (model.isPositive()) "All Photos Here" else if (rolls.active != null) "Whole Roll" else "All Scans Here";
+    switch (frame_view.drawPanel(ctx, model, allocator, io, config_path, export_active, folder_label)) {
+        .none => {},
+        .export_frame => runFrameExport(model, export_worker, ui, rolls, null) catch |err| setProcessUiError(model, err),
+    }
+    _ = printer;
+    if (model.process_selection_count == 0) return;
+    layoutRow(ctx, 30.0, 1);
+    tooltip(ctx, "Lay this frame out on a sheet, soft-proof it for the paper, and print it (" ++ (if (builtin.os.tag == .macos) "Cmd" else "Ctrl") ++ "+4)");
+    if (c.nk_button_label(ctx, "Print...") != 0) model.show(.print);
+}
+
+/// The Print view's panel: which frame, then the printer, paper, layout,
+/// profile, and Print.
+fn drawPrintView(
+    ctx: *c.struct_nk_context,
+    model: *cerealgrain.native_ui.State,
+    allocator: std.mem.Allocator,
+    config_path: []const u8,
+    ui: *const ProcessUiState,
+    export_worker: *ProcessExportWorker,
     preview: *const frame_view.FramePreview,
     printer: *print_panel_ui.PrintPanel,
     rolls: *roll_panel.RollPanel,
 ) void {
-    const export_active = model.process_exporting or export_worker.isRunning();
-    switch (frame_view.drawPanel(ctx, model, allocator, io, config_path, preview, export_active)) {
-        .none => {},
-        .export_frame => runFrameExport(model, export_worker, ui, rolls, null) catch |err| setProcessUiError(model, err),
+    const export_active = model.process_exporting or export_worker.isRunning() or (positive_exports != null and positive_exports.?.isBusy());
+    layoutRow(ctx, 24.0, 1);
+    c.nk_label(ctx, if (model.isPositive()) "Image" else "Frame", c.NK_TEXT_LEFT);
+    if (model.processing_preview == null or model.process_selection_count == 0) {
+        chrome.drawWrappedText(ctx, "Nothing to print yet: open a frame from the Library.");
+        return;
     }
-    if (model.process_selection_count == 0) return;
-    switch (printer.draw(ctx, model, allocator, config_path, export_active, frameAspect(model))) {
+    if (model.frame_view_index >= model.process_selection_count) model.frame_view_index = model.process_selection_count - 1;
+    layoutRow(ctx, 28.0, 3);
+    var position_buffer: [48]u8 = undefined;
+    if (model.isPositive()) {
+        const nav = model.processingNavigationInfo();
+        if (c.nk_button_label(ctx, "Prev") != 0) model.image_step_request = -1;
+        chrome.drawText(ctx, std.fmt.bufPrint(&position_buffer, "Image {d} of {d}", .{ nav.image_idx + 1, nav.image_count }) catch "");
+        if (c.nk_button_label(ctx, "Next") != 0) model.image_step_request = 1;
+    } else {
+        const count = model.process_selection_count;
+        if (c.nk_button_label(ctx, "Prev") != 0 and model.frame_view_index > 0) model.frame_view_index -= 1;
+        chrome.drawText(ctx, std.fmt.bufPrint(&position_buffer, "Frame {d} of {d}", .{ model.frame_view_index + 1, count }) catch "");
+        if (c.nk_button_label(ctx, "Next") != 0 and model.frame_view_index + 1 < count) model.frame_view_index += 1;
+    }
+    switch (printer.draw(ctx, model, allocator, config_path, export_active, printAspect(model, preview))) {
         .none => {},
         .print => {
             const order = printer.order() catch |err| return setProcessUiError(model, err);
             runFrameExport(model, export_worker, ui, rolls, &order) catch |err| setProcessUiError(model, err);
         },
     }
+}
+
+/// The frame as it prints, width over height: its preview's, else its
+/// rectangle's.
+fn printAspect(model: *const cerealgrain.native_ui.State, preview: *const frame_view.FramePreview) f64 {
+    if (preview.texture != null and preview.width > 0 and preview.height > 0) {
+        return @as(f64, @floatFromInt(preview.width)) / @as(f64, @floatFromInt(preview.height));
+    }
+    return frameAspect(model);
+}
+
+/// The Print view's canvas: the sheet, its printable area, and the frame
+/// where it will print (turned, trimmed by Fill, cut at the paper's edge
+/// when borderless), as the soft proof renders it. Without a printer's
+/// settings yet, the frame alone.
+fn renderPrintSheet(renderer: *c.SDL_Renderer, preview: *const frame_view.FramePreview, printer: *const print_panel_ui.PrintPanel, model: *const cerealgrain.native_ui.State) void {
+    if (model.process_selection_count == 0) return;
+    const out = chrome.renderLogicalSize(renderer) orelse return;
+    const area = chrome.canvasArea(out.w, out.h);
+    const box = c.SDL_FRect{ .x = @floatCast(area.x), .y = @floatCast(area.y), .w = @floatFromInt(area.w), .h = @floatFromInt(area.h) };
+    const laid = printer.sheet(printAspect(model, preview)) orelse {
+        preview.render(renderer, box);
+        return;
+    };
+    const page = laid.page;
+    const placed = laid.placed;
+    const margin: f32 = chrome.runtime_ui_config.metrics().margin * 2.0;
+    const scale: f32 = @floatCast(@min((box.w - 2.0 * margin) / page.width_pt, (box.h - 2.0 * margin) / page.height_pt));
+    if (!(scale > 0.0)) return;
+    const sheet_w: f32 = @as(f32, @floatCast(page.width_pt)) * scale;
+    const sheet_h: f32 = @as(f32, @floatCast(page.height_pt)) * scale;
+    const sheet = c.SDL_FRect{ .x = box.x + (box.w - sheet_w) / 2.0, .y = box.y + (box.h - sheet_h) / 2.0, .w = sheet_w, .h = sheet_h };
+    _ = c.SDL_SetRenderDrawColor(renderer, 248, 248, 245, 255);
+    _ = c.SDL_RenderFillRect(renderer, &sheet);
+    if (page.borderless_scale <= 1.0) {
+        _ = c.SDL_SetRenderDrawColor(renderer, 200, 200, 196, 255);
+        const printable = pageRectOnScreen(sheet, scale, page.height_pt, page.imageable);
+        _ = c.SDL_RenderRect(renderer, &printable);
+    }
+    const texture = preview.texture orelse return;
+    const target = pageRectOnScreen(sheet, scale, page.height_pt, placed.rect);
+    // The share of the frame printed, centred (Fill trims).
+    const tw: f32 = @floatFromInt(preview.width);
+    const th: f32 = @floatFromInt(preview.height);
+    const kept_w = tw * @as(f32, @floatCast(placed.kept[0]));
+    const kept_h = th * @as(f32, @floatCast(placed.kept[1]));
+    const source = c.SDL_FRect{ .x = (tw - kept_w) / 2.0, .y = (th - kept_h) / 2.0, .w = kept_w, .h = kept_h };
+    // Borderless prints run past the paper's edges: show the paper's part.
+    const clip = c.SDL_Rect{ .x = @intFromFloat(sheet.x), .y = @intFromFloat(sheet.y), .w = @intFromFloat(@ceil(sheet.w)), .h = @intFromFloat(@ceil(sheet.h)) };
+    _ = c.SDL_SetRenderClipRect(renderer, &clip);
+    defer _ = c.SDL_SetRenderClipRect(renderer, null);
+    if (placed.turned) {
+        // A quarter turn clockwise, as the print turns it.
+        const unturned = c.SDL_FRect{ .x = target.x + (target.w - target.h) / 2.0, .y = target.y + (target.h - target.w) / 2.0, .w = target.h, .h = target.w };
+        _ = c.SDL_RenderTextureRotated(renderer, texture, &source, &unturned, 90.0, null, c.SDL_FLIP_NONE);
+    } else {
+        _ = c.SDL_RenderTexture(renderer, texture, &source, &target);
+    }
+}
+
+/// A rectangle in page points (up from the lower-left corner) on the
+/// sheet as drawn.
+fn pageRectOnScreen(sheet: c.SDL_FRect, scale: f32, page_h: f64, r: [4]f64) c.SDL_FRect {
+    return .{
+        .x = sheet.x + @as(f32, @floatCast(r[0])) * scale,
+        .y = sheet.y + @as(f32, @floatCast(page_h - r[3])) * scale,
+        .w = @as(f32, @floatCast(r[2] - r[0])) * scale,
+        .h = @as(f32, @floatCast(r[3] - r[1])) * scale,
+    };
 }
 
 /// The Frame view's frame, width over height as it exports (turned).
@@ -4166,8 +4473,19 @@ fn softProof(printer: *const print_panel_ui.PrintPanel) ?cerealgrain.native_ui_f
     return cerealgrain.native_ui_frame_preview_worker.Proof.init(profile.path, printer.proofIntent(), printer.paper_white);
 }
 
-fn renderFrameTexture(renderer: *c.SDL_Renderer, preview: *const frame_view.FramePreview, model: *const cerealgrain.native_ui.State) void {
-    preview.render(renderer, model);
+/// The shown frame in its pinned look, when one is pinned.
+fn pinnedKey(model: *const cerealgrain.native_ui.State) ?cerealgrain.native_ui_frame_preview_worker.Key {
+    const pin = model.pinnedLookShown() orelse return null;
+    var key = frame_view.keyFor(model, pin.frame, null) orelse return null;
+    key.render_options = pin.options;
+    return key;
+}
+
+fn renderFrameTexture(renderer: *c.SDL_Renderer, preview: *const frame_view.FramePreview, compare: *const frame_view.FramePreview, model: *const cerealgrain.native_ui.State) void {
+    if (model.process_selection_count == 0) return;
+    const boxes = frame_view.canvasBoxes(renderer, model) orelse return;
+    preview.render(renderer, boxes.main);
+    if (boxes.compare) |box| compare.render(renderer, box);
 }
 
 /// Exports the Frame view's frame alone: a roll strip's under the roll's
@@ -4181,6 +4499,13 @@ fn runFrameExport(
 ) !void {
     const index = model.frame_view_index;
     const image_path = model.currentProcessingImagePathForWorker();
+    if (model.isPositive()) {
+        const path = image_path orelse return error.NoProcessImageLoaded;
+        const output = try library_ui.positiveOutputPath(std.heap.page_allocator, model, path);
+        defer std.heap.page_allocator.free(output);
+        try positive_exports.?.enqueue(path, output, model.frameRenderOptions(index), if (print) |order| order.* else null);
+        return;
+    }
     if (if (image_path) |path| rolls.stripNumberOf(path) else null) |strip_number| {
         var name_buffer: [96]u8 = undefined;
         _ = try worker.startFromState(model, .{
@@ -4201,20 +4526,16 @@ fn runFrameExport(
     });
 }
 
+/// The Show Exports button, in the row's next cell; its tooltip says where.
 fn drawExportFolder(ctx: *c.struct_nk_context, model: *cerealgrain.native_ui.State, io: std.Io, relative: []const u8) void {
     var path_buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
-    var line_buffer: [std.fs.max_path_bytes + 64]u8 = undefined;
-    const shown = cerealgrain.native_ui_folders.displayPath(&path_buffer, relative);
-    chrome.drawWrappedText(ctx, std.fmt.bufPrint(&line_buffer, "Saved to {s}", .{shown}) catch shown);
-    layoutRow(ctx, 28.0, 2);
-    tooltip(ctx, "Show the exports folder in Finder (or your file manager)");
-    if (c.nk_button_label(ctx, "Open Folder") != 0) {
+    tooltip(ctx, cerealgrain.native_ui_folders.displayPath(&path_buffer, relative));
+    if (c.nk_button_label(ctx, "Show Exports") != 0) {
         cerealgrain.native_ui_folders.open(std.heap.page_allocator, io, relative) catch |err| {
             var status_buffer: [96]u8 = undefined;
             model.setStatus(std.fmt.bufPrint(&status_buffer, "Could not open the exports folder: {s}", .{@errorName(err)}) catch "Could not open the exports folder");
         };
     }
-    c.nk_label(ctx, "", c.NK_TEXT_LEFT);
 }
 
 /// The print copy: an 8-bit JPEG sized for a print, written next to each
@@ -4229,7 +4550,11 @@ fn drawProcessPrintControls(
 ) void {
     const metrics = chrome.runtime_ui_config.metrics();
     const item_height: c_int = @intFromFloat(metrics.row(24.0));
-    layoutRow(ctx, 28.0, 2);
+    const ratios = [_]f32{ 0.3, 0.4, 0.3 };
+    layoutRowRatios(ctx, 28.0, &ratios);
+    // The help on the label: a tooltip on a pulldown keeps it from opening.
+    tooltip(ctx, "An 8-bit JPEG of each frame sized for the print, uncropped, beside its TIFF; never upscaled. Labs print at 300 dpi, Epson printers at 360, or 720 at their finest. Roll exports follow it");
+    c.nk_label(ctx, "Print copy", c.NK_TEXT_LEFT);
     const size_index = c.nk_combo(ctx, &print_size_labels, print_size_labels.len, ui.print_size_index, item_height, c.nk_vec2(metrics.row(200.0), metrics.row(420.0)));
     const resolution_index = c.nk_combo(ctx, &print_resolution_labels, print_resolution_labels.len, ui.print_resolution_index, item_height, c.nk_vec2(metrics.row(200.0), metrics.row(120.0)));
     if (size_index != ui.print_size_index) {
@@ -4441,27 +4766,6 @@ const ProcessConfirmation = struct {
     }
 
     fn pending(self: ProcessConfirmation) bool {
-        return self.name != null;
-    }
-};
-
-/// A Delete waiting for Confirm: unlike Trash, it cannot be undone.
-const GalleryConfirmation = struct {
-    name: ?[]u8 = null,
-
-    fn deinit(self: *GalleryConfirmation, allocator: std.mem.Allocator) void {
-        if (self.name) |name| {
-            allocator.free(name);
-            self.name = null;
-        }
-    }
-
-    fn request(self: *GalleryConfirmation, allocator: std.mem.Allocator, name: []const u8) !void {
-        self.deinit(allocator);
-        self.name = try allocator.dupe(u8, name);
-    }
-
-    fn pending(self: GalleryConfirmation) bool {
         return self.name != null;
     }
 };

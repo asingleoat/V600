@@ -7,8 +7,10 @@ const std = @import("std");
 
 const processing_export = @import("../processing/export.zig");
 const film_stocks = @import("../processing/film_stocks.zig");
+const codecs = @import("../codecs.zig");
 const icc = @import("../processing/icc.zig");
 const inversion = @import("../processing/inversion.zig");
+const positive = @import("../processing/positive.zig");
 const processing_render = @import("../processing/render.zig");
 const rgb_space = @import("../processing/rgb_space.zig");
 
@@ -19,11 +21,15 @@ pub const CropKey = struct {
     rect: processing_export.FrameRect,
     coeffs: film_stocks.Coefficients,
     dmin: ?[3]f64,
+    /// A digital positive, decoded through its profile into `primaries`
+    /// rather than inverted.
+    positive: bool = false,
+    primaries: rgb_space.Space = .srgb,
 
     pub fn eql(self: CropKey, other: CropKey) bool {
         return self.generation == other.generation and self.raw_ptr == other.raw_ptr and
             std.meta.eql(self.rect, other.rect) and std.meta.eql(self.coeffs, other.coeffs) and
-            std.meta.eql(self.dmin, other.dmin);
+            std.meta.eql(self.dmin, other.dmin) and self.positive == other.positive and self.primaries == other.primaries;
     }
 };
 
@@ -73,6 +79,8 @@ pub const CropSource = struct {
     width: usize,
     height: usize,
     rect: processing_export.FrameRect,
+    /// How a positive's pixels relate to light (owned).
+    encoding: codecs.Encoding = .{ .display = null },
 
     /// Copies the neighbourhood of `rect` (preview pixels) out of `raw`.
     pub fn copy(allocator: std.mem.Allocator, raw: []const u16, width: usize, height: usize, rect: processing_export.FrameRect) !CropSource {
@@ -92,10 +100,72 @@ pub const CropSource = struct {
         return .{ .pixels = pixels, .width = x1 - x0, .height = y1 - y0, .rect = local };
     }
 
+    /// As `copy`, averaged down in whole-pixel blocks so the frame's long
+    /// side is at most about `long_side` pixels: for thumbnails.
+    pub fn copyScaled(allocator: std.mem.Allocator, raw: []const u16, width: usize, height: usize, rect: processing_export.FrameRect, long_side: usize) !CropSource {
+        const full = try copy(allocator, raw, width, height, rect);
+        const factor: usize = @intFromFloat(@max(1.0, @floor(@max(rect.w, rect.h) / @as(f64, @floatFromInt(long_side)))));
+        if (factor == 1) return full;
+        defer full.deinit(allocator);
+        const out_w = full.width / factor;
+        const out_h = full.height / factor;
+        if (out_w == 0 or out_h == 0) return error.FrameOutsidePreview;
+        const pixels = try allocator.alloc(u16, out_w * out_h * 3);
+        const count = factor * factor;
+        for (0..out_h) |y| {
+            for (0..out_w) |x| {
+                var sums = [3]u64{ 0, 0, 0 };
+                for (0..factor) |dy| {
+                    const row = full.pixels[((y * factor + dy) * full.width + x * factor) * 3 ..][0 .. factor * 3];
+                    for (0..factor) |dx| {
+                        for (0..3) |ch| sums[ch] += row[dx * 3 + ch];
+                    }
+                }
+                for (0..3) |ch| pixels[(y * out_w + x) * 3 + ch] = @intCast(sums[ch] / count);
+            }
+        }
+        const f: f64 = @floatFromInt(factor);
+        var local = full.rect;
+        local.cx /= f;
+        local.cy /= f;
+        local.w /= f;
+        local.h /= f;
+        return .{ .pixels = pixels, .width = out_w, .height = out_h, .rect = local };
+    }
+
     pub fn deinit(self: CropSource, allocator: std.mem.Allocator) void {
         allocator.free(self.pixels);
+        self.encoding.deinit(allocator);
+    }
+
+    /// Takes a copy of a positive's encoding.
+    pub fn withEncoding(self: CropSource, allocator: std.mem.Allocator, encoding: codecs.Encoding) !CropSource {
+        var source = self;
+        source.encoding = try encoding.clone(allocator);
+        return source;
     }
 };
+
+test "a scaled crop averages blocks and scales the frame with them" {
+    const allocator = std.testing.allocator;
+    const width = 40;
+    const height = 20;
+    var raw: [width * height * 3]u16 = undefined;
+    for (0..height) |y| for (0..width) |x| for (0..3) |ch| {
+        raw[(y * width + x) * 3 + ch] = @intCast(x * 100 + ch);
+    };
+    const rect = processing_export.FrameRect{ .cx = 20.0, .cy = 10.0, .w = 16.0, .h = 8.0, .angle = 0.0, .rotation = 0 };
+    const full = try CropSource.copy(allocator, &raw, width, height, rect);
+    defer full.deinit(allocator);
+    const scaled = try CropSource.copyScaled(allocator, &raw, width, height, rect, 4);
+    defer scaled.deinit(allocator);
+    try std.testing.expectEqual(full.width / 4, scaled.width);
+    try std.testing.expectEqual(full.height / 4, scaled.height);
+    try std.testing.expectApproxEqAbs(full.rect.cx / 4.0, scaled.rect.cx, 1e-9);
+    try std.testing.expectApproxEqAbs(4.0, scaled.rect.w, 1e-9);
+    // Columns x0..x0+3 average to x0 + 1.5, in hundreds.
+    try std.testing.expectEqual(full.pixels[0] + 150, scaled.pixels[0]);
+}
 
 pub const Result = struct {
     key: Key,
@@ -242,7 +312,7 @@ pub const Worker = struct {
     fn run(self: *Worker) !void {
         const allocator = self.allocator;
         const job = self.job.?;
-        var estimated_dmin = job.key.crop.dmin == null;
+        var estimated_dmin = job.key.crop.dmin == null and !job.key.crop.positive;
         if (!self.hasCrop(job.key.crop)) {
             const source = job.source orelse return error.FramePreviewSourceMissing;
             self.cache.deinit(allocator);
@@ -251,15 +321,24 @@ pub const Worker = struct {
             for (source.pixels, values) |sample, *value| value.* = @floatFromInt(sample);
             const crop = try processing_export.cropFrame(allocator, values, source.width, source.height, 3, source.rect);
             defer crop.deinit(allocator);
-            const scene = try allocator.alloc(f64, crop.pixels.len);
+            const scene = if (job.key.crop.positive) blk: {
+                const encoded = try allocator.alloc(u16, crop.pixels.len);
+                defer allocator.free(encoded);
+                for (crop.pixels, encoded) |value, *out| out.* = @intFromFloat(std.math.clamp(@round(value), 0.0, 65535.0));
+                break :blk try positive.sceneFromPositive(allocator, encoded, source.encoding, job.key.crop.primaries);
+            } else blk: {
+                const scene = try allocator.alloc(f64, crop.pixels.len);
+                errdefer allocator.free(scene);
+                _ = try inversion.invertNegative(allocator, crop.pixels, scene, .{
+                    .dmin = job.key.crop.dmin,
+                    .coeffs = job.key.crop.coeffs,
+                });
+                break :blk scene;
+            };
             errdefer allocator.free(scene);
-            _ = try inversion.invertNegative(allocator, crop.pixels, scene, .{
-                .dmin = job.key.crop.dmin,
-                .coeffs = job.key.crop.coeffs,
-            });
             self.cache = .{ .key = job.key.crop, .width = crop.width, .height = crop.height, .scene = scene };
         } else {
-            estimated_dmin = self.cache.key.?.dmin == null;
+            estimated_dmin = self.cache.key.?.dmin == null and !self.cache.key.?.positive;
         }
 
         const width = self.cache.width;

@@ -91,6 +91,8 @@ pub const PrintPanel = struct {
     profile_index: c_int = 0,
     layout_index: c_int = 0,
     fill: bool = false,
+    /// Index into `bleeds`.
+    bleed_index: c_int = default_bleed_index,
     perceptual: bool = false,
     bpc: bool = true,
     copies: c_int = 1,
@@ -207,6 +209,11 @@ pub const PrintPanel = struct {
             if (prints.sizeIndex(name)) |i| self.layout_index = @intCast(i + 1);
         }
         self.fill = model.processing_config.flag("print_fill");
+        if (savedString(model, "print_bleed")) |name| {
+            for (bleeds, 0..) |bleed, i| {
+                if (std.mem.eql(u8, bleed.name, name)) self.bleed_index = @intCast(i);
+            }
+        }
         self.perceptual = model.processing_config.flag("print_perceptual");
         if (model.processing_config.value("print_black_point")) |value| self.bpc = value.asFloat() != 0.0;
     }
@@ -306,6 +313,7 @@ pub const PrintPanel = struct {
             result.placement.size_in = .{ size.short_in, size.long_in };
         }
         result.placement.fill = self.fill;
+        result.placement.bleed_mm = bleeds[@intCast(self.bleed_index)].mm;
         result.color = self.proofIntent();
         result.copies = @intCast(self.copies);
         return result;
@@ -362,6 +370,18 @@ pub const PrintPanel = struct {
             self.fill = fill != 0;
             self.saveFlag(model, allocator, config_path, "print_fill", self.fill);
         }
+        // Greyed on paper with margins, so the panel keeps its shape.
+        const borderless = if (self.sheet(frame_aspect)) |laid| laid.page.borderless_scale > 1.0 else false;
+        layoutRow(ctx, 28.0, 2);
+        tooltip(ctx, if (borderless) "How far the print runs past the paper's edges, in case the paper sits a little off in the printer. More is safer against thin white edges and trims more of the frame; the driver's own overscan enlarges the whole print, here by its scaling factor" else "Borderless paper sizes only");
+        c.nk_label(ctx, "Bleed", c.NK_TEXT_LEFT);
+        if (!borderless) c.nk_widget_disable_begin(ctx);
+        const bleed = c.nk_combo(ctx, &bleed_labels, bleed_labels.len, self.bleed_index, item_height, wide);
+        if (!borderless) c.nk_widget_disable_end(ctx);
+        if (borderless and bleed != self.bleed_index) {
+            self.bleed_index = bleed;
+            self.save(model, allocator, config_path, "print_bleed", bleeds[@intCast(bleed)].name);
+        }
 
         layoutRow(ctx, 28.0, 2);
         tooltip(ctx, "The ICC profile for this printer, ink, and paper. \"For the paper\" takes the driver's profile matching the chosen paper");
@@ -372,20 +392,27 @@ pub const PrintPanel = struct {
             self.save(model, allocator, config_path, "print_profile", if (chosen_profile == 0) "" else self.profiles[@intCast(chosen_profile - 1)].label);
         }
         const in_use = self.activeProfile();
-        if (self.profile_index == 0) {
+        {
             var buffer: [256]u8 = undefined;
-            chrome.drawWrappedText(ctx, if (in_use) |p| std.fmt.bufPrint(&buffer, "Using {s}", .{std.fs.path.stem(p.path)}) catch "" else "No driver profile matches this paper: choose one.");
+            layoutRow(ctx, 22.0, 1);
+            chrome.drawText(ctx, if (in_use) |p| std.fmt.bufPrint(&buffer, "In use: {s}", .{std.fs.path.stem(p.path)}) catch "" else "No profile matches this paper: choose one");
         }
-        layoutRow(ctx, 24.0, 2);
-        tooltip(ctx, "Perceptual compresses every colour into the paper's range, keeping their relations; off (relative colorimetric) keeps colours the paper can print exactly and clips the rest");
-        var perceptual = nkBool(self.perceptual);
-        if (c.nk_checkbox_label(ctx, "Perceptual", &perceptual) != 0) {
-            self.perceptual = perceptual != 0;
-            self.saveFlag(model, allocator, config_path, "print_perceptual", self.perceptual);
+        const rendering_ratios = [_]f32{ 0.3, 0.32, 0.38 };
+        chrome.layoutRowRatios(ctx, 26.0, &rendering_ratios);
+        tooltip(ctx, "Relative keeps the colours the paper can print exactly and clips the rest; Perceptual compresses every colour into the paper's range, keeping their relations");
+        c.nk_label(ctx, "Rendering", c.NK_TEXT_LEFT);
+        if (chrome.optionClicked(ctx, "Relative", !self.perceptual) and self.perceptual) {
+            self.perceptual = false;
+            self.saveFlag(model, allocator, config_path, "print_perceptual", false);
         }
-        tooltip(ctx, "Black point compensation: maps the frame's black to the paper's deepest black, so shadows keep their detail");
+        if (chrome.optionClicked(ctx, "Perceptual", self.perceptual) and !self.perceptual) {
+            self.perceptual = true;
+            self.saveFlag(model, allocator, config_path, "print_perceptual", true);
+        }
+        layoutRow(ctx, 24.0, 1);
+        tooltip(ctx, "Maps the frame's black to the paper's deepest black, so shadows keep their detail");
         var bpc = nkBool(self.bpc);
-        if (c.nk_checkbox_label(ctx, "Black point", &bpc) != 0) {
+        if (c.nk_checkbox_label(ctx, "Black point compensation", &bpc) != 0) {
             self.bpc = bpc != 0;
             self.saveFlag(model, allocator, config_path, "print_black_point", self.bpc);
         }
@@ -398,31 +425,32 @@ pub const PrintPanel = struct {
         var paper_white = nkBool(self.paper_white);
         if (c.nk_checkbox_label(ctx, "Paper white", &paper_white) != 0) self.paper_white = paper_white != 0;
 
+        layoutRow(ctx, 30.0, 2);
+        c.nk_property_int(ctx, "Copies", 1, &self.copies, 99, 1, 1);
+        if (busy) c.nk_widget_disable_begin(ctx);
+        tooltip(ctx, "Exports this frame with its look, then sends it to the printer, converted to the paper's profile");
+        const pressed = c.nk_button_label(ctx, if (busy) "Exporting..." else "Print") != 0 and !busy;
+        if (busy) c.nk_widget_disable_end(ctx);
+        // Last, where it moves nothing.
         if (printing.setup.colorOff(file) == null) {
             chrome.drawWrappedText(ctx, "No driver setting to turn its own colour adjustment off was found; the print may be adjusted twice.");
         }
-        if (self.pageSummary(file, frame_aspect)) |summary| chrome.drawWrappedText(ctx, summary);
-
-        layoutRow(ctx, 30.0, 2);
-        c.nk_property_int(ctx, "Copies", 1, &self.copies, 99, 1, 1);
-        if (busy) {
-            c.nk_label(ctx, "Exporting...", c.NK_TEXT_LEFT);
-        } else {
-            tooltip(ctx, "Exports this frame with its look, then sends it to the printer, converted to the paper's profile");
-            if (c.nk_button_label(ctx, "Print This Frame") != 0) {
-                if (in_use == null) {
-                    model.setStatus("Choose a profile for this paper first");
-                    return .none;
-                }
-                return .print;
+        if (pressed) {
+            if (in_use == null) {
+                model.setStatus("Choose a profile for this paper first");
+                return .none;
             }
+            return .print;
         }
         return .none;
     }
 
     var summary_buffer: [160]u8 = undefined;
 
-    fn pageSummary(self: *const PrintPanel, file: *const printing.ppd.Ppd, frame_aspect: f64) ?[]const u8 {
+    /// The sheet the chosen settings print on, and where a frame of
+    /// `frame_aspect` (width over height) lands on it.
+    pub fn sheet(self: *const PrintPanel, frame_aspect: f64) ?struct { page: printing.raster.Page, placed: printing.job.Layout } {
+        const file = &(self.ppd orelse return null);
         var chosen: [3]printing.setup.Chosen = undefined;
         var count: usize = 0;
         inline for (.{ "resolution", "page_size" }) |name| {
@@ -434,14 +462,21 @@ pub const PrintPanel = struct {
         const page = printing.setup.page(file, chosen[0..count]) catch return null;
         const order_value = self.order() catch return null;
         const width: usize = @intFromFloat(@round(1000.0 * @max(frame_aspect, 1.0 / 1000.0)));
-        const placed = printing.job.layout(page, width, 1000, order_value.placement);
-        return std.fmt.bufPrint(&summary_buffer, "Prints {d:.2} x {d:.2} in on a {d:.2} x {d:.2} in sheet{s}{s}.", .{
+        return .{ .page = page, .placed = printing.job.layout(page, width, 1000, order_value.placement) };
+    }
+
+    /// What prints where, for the Print view's canvas.
+    pub fn pageSummary(self: *const PrintPanel, frame_aspect: f64) ?[]const u8 {
+        const laid = self.sheet(frame_aspect) orelse return null;
+        const page = laid.page;
+        const placed = laid.placed;
+        return std.fmt.bufPrint(&summary_buffer, "{d:.2} x {d:.2} in on {d:.2} x {d:.2} in{s}{s}", .{
             placed.size_in[0],
             placed.size_in[1],
             page.width_pt / 72.0,
             page.height_pt / 72.0,
             if (placed.turned) ", turned" else "",
-            if (placed.shrunk) ", shrunk to the printable area" else "",
+            if (placed.shrunk) ", shrunk to fit" else "",
         }) catch null;
     }
 
@@ -474,14 +509,40 @@ pub const PrintPanel = struct {
 
     fn saveFlag(self: *PrintPanel, model: *State, allocator: std.mem.Allocator, config_path: []const u8, name: []const u8, value: bool) void {
         const updates = [_]config.Override{.{ .name = name, .value = .{ .boolean = value } }};
-        model.saveProcessingSettings(allocator, self.io, config_path, &updates) catch {};
+        model.saveProcessingSettings(allocator, self.io, config_path, &updates) catch |err| reportSaveError(model, err);
     }
 
     fn save(self: *PrintPanel, model: *State, allocator: std.mem.Allocator, config_path: []const u8, name: []const u8, value: []const u8) void {
         const fixed = config.FixedString.from(value) catch return;
         const updates = [_]config.Override{.{ .name = name, .value = .{ .string = fixed } }};
-        model.saveProcessingSettings(allocator, self.io, config_path, &updates) catch {};
+        model.saveProcessingSettings(allocator, self.io, config_path, &updates) catch |err| reportSaveError(model, err);
     }
+};
+
+fn reportSaveError(model: *State, err: anyerror) void {
+    var buffer: [96]u8 = undefined;
+    model.setStatus(std.fmt.bufPrint(&buffer, "Could not save the print settings: {s}", .{@errorName(err)}) catch "Could not save the print settings");
+}
+
+/// How far a borderless print runs past the paper's edges: millimetres, or
+/// the driver's overscan (null).
+const Bleed = struct { name: []const u8, label: [*:0]const u8, mm: ?f64 };
+const bleeds = [_]Bleed{
+    .{ .name = "0", .label = "None", .mm = 0.0 },
+    .{ .name = "0.25", .label = "0.25 mm", .mm = 0.25 },
+    .{ .name = "0.5", .label = "0.5 mm", .mm = 0.5 },
+    .{ .name = "1", .label = "1 mm", .mm = 1.0 },
+    .{ .name = "2", .label = "2 mm", .mm = 2.0 },
+    .{ .name = "driver", .label = "Driver's overscan", .mm = null },
+};
+const default_bleed_index: c_int = blk: {
+    for (bleeds, 0..) |bleed, i| if (bleed.mm != null and bleed.mm.? == printing.job.default_bleed_mm) break :blk i;
+    unreachable;
+};
+const bleed_labels = blk: {
+    var labels: [bleeds.len][*:0]const u8 = undefined;
+    for (bleeds, &labels) |bleed, *label| label.* = bleed.label;
+    break :blk labels;
 };
 
 const layout_labels = blk: {

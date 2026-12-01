@@ -24,6 +24,11 @@ Every component is built by nixpkgs at the revision pinned in `flake.lock`;
 | Little CMS | 2.18 | MIT | `lcms2` | macOS app, Linux CLI |
 | zlib | 1.3.2 | Zlib | `zlib` | macOS app, Linux CLI |
 | libusb | 1.0.29 | LGPL-2.1-or-later | `libusb` | macOS app |
+| LibRaw | 0.22.0 | LGPL-2.1 or CDDL-1.0, at the user's choice | `libraw` | macOS app |
+| libjxl (libjxl, libjxl_cms, libjxl_threads) | 0.11.2 | BSD-3-Clause, with Google's patent grant | `libjxl` | macOS app |
+| Highway (compiled into libjxl) | 1.3.0 | Apache-2.0 or BSD-3-Clause | `highway` | macOS app |
+| Brotli | 1.2.0 | MIT | `brotli` | macOS app |
+| libintl (GNU gettext's runtime, which libjxl loads) | 1.0 | LGPL-2.1-or-later | `gettext` | macOS app |
 | Zig standard library and runtime | 0.16.0 | MIT | `zig` | macOS app, Linux CLI |
 | musl libc | 1.2.5 (as bundled with Zig) | MIT | `musl` | Linux CLI |
 
@@ -32,11 +37,14 @@ Notes:
 - liblzma is 0BSD; `xz/COPYING` says which other parts of XZ Utils, none of
   them in liblzma, use other licenses.
 
-## Source for the LGPL library
+## Source for the LGPL libraries
 
-libusb ships in the macOS app as a separate dynamic library in
-`Contents/Frameworks`, which can be replaced. Its source, as built:
+libusb, LibRaw, and libintl ship in the macOS app as separate dynamic
+libraries in `Contents/Frameworks`, which can be replaced. Their source, as
+built:
 
 - libusb 1.0.29: https://github.com/libusb/libusb/archive/v1.0.29.tar.gz
+- LibRaw 0.22.0: https://github.com/LibRaw/LibRaw/archive/refs/tags/0.22.0.tar.gz
+- GNU gettext 1.0 (libintl is `gettext-runtime/intl`): https://ftp.gnu.org/gnu/gettext/gettext-1.0.tar.gz
 
 with the nixpkgs build recipes and patches at the `flake.lock` revision.

@@ -22,7 +22,17 @@ const ui_smoke_steps = [_]UiSmokeSpec{
     .{ .arg = "--process-dump-smoke", .name = "native-process-dump-smoke", .description = "Verify native Process selection dump diagnostics" },
     .{ .arg = "--process-export-smoke", .name = "native-process-export-smoke", .description = "Verify native Process export flow starts from the UI" },
     .{ .arg = "--frame-render-smoke", .name = "native-frame-render-smoke", .description = "Verify the Frame view renders its frame and re-renders it live as its look changes" },
-    .{ .arg = "--frame-print-smoke", .name = "native-frame-print-smoke", .description = "Verify the Frame view's Print section lists the printers and soft-proofs the frame (never prints)" },
+    .{ .arg = "--positive-smoke", .name = "native-positive-smoke", .description = "Verify a digital positive renders As Shot in the Frame view, exports with its pixels kept, and shows in the Library" },
+    .{ .arg = "--develop-smoke", .name = "native-develop-smoke", .description = "Verify the roll look, undo, copy and paste of looks, side-by-side comparison, and the before view in the Frame view" },
+    .{ .arg = "--library-smoke", .name = "native-library-smoke", .description = "Verify the Library reads a folder's scans, draws their frames, and opens a frame and a strip's framing" },
+    .{ .arg = "--frame-print-smoke", .name = "native-frame-print-smoke", .description = "Verify the Print view lists the printers, soft-proofs the frame, and lays it out on the sheet (never prints)" },
+    .{ .arg = "--preview-render-smoke", .name = "native-preview-render-smoke", .description = "Verify the scan preview texture renders" },
+    .{ .arg = "--scan-interaction-smoke", .name = "native-scan-interaction-smoke", .description = "Verify drawing and adjusting the scan selection on the preview" },
+    .{ .arg = "--process-render-smoke", .name = "native-process-render-smoke", .description = "Verify the Strip view renders its inverted preview" },
+    .{ .arg = "--process-interaction-smoke", .name = "native-process-interaction-smoke", .description = "Verify drawing, moving, rotating and deleting frames and the rebate on the Strip canvas" },
+    .{ .arg = "--process-selector-smoke", .name = "native-process-selector-smoke", .description = "Verify choosing a scan from the Strip view's list" },
+    .{ .arg = "--process-confirm-smoke", .name = "native-process-confirm-smoke", .description = "Verify the Strip view's delete confirmation" },
+    .{ .arg = "--process-worker-screenshot-smoke", .name = "native-process-worker-screenshot-smoke", .description = "Verify the Strip view draws while its worker loads" },
     .{ .arg = "--preview-worker-smoke", .name = "native-preview-worker-smoke-skip", .description = "Verify native preview hardware smoke skips without CEREALGRAIN_HARDWARE_SMOKE=1", .clear_env = true },
     .{ .arg = "--scan-worker-smoke", .name = "native-scan-worker-smoke-skip", .description = "Verify native scan hardware smoke skips without CEREALGRAIN_HARDWARE_SMOKE=1", .clear_env = true },
     .{ .arg = "--roll-strip-smoke", .name = "native-roll-strip-smoke-skip", .description = "Verify the native Scan Strip hardware smoke skips without CEREALGRAIN_HARDWARE_SMOKE=1", .clear_env = true },
@@ -66,12 +76,19 @@ pub fn build(b: *std.Build) void {
     const enable_ui = b.option(bool, "ui", "Build the SDL3/Nuklear native UI") orelse false;
     const enable_webgpu = b.option(bool, "webgpu", "Build the optional WebGPU processing backend") orelse false;
     const static = b.option(bool, "static", "Link the CLI fully statically (Linux musl targets; built by the flake's cli-static package)") orelse false;
+    // On unless static: the static CLI links what nixpkgs builds static,
+    // which leaves these out.
+    const codecs: Codecs = .{
+        .jxl = b.option(bool, "jxl", "Read JPEG XL positives (libjxl; default on, off for -Dstatic)") orelse !static,
+        .raw = b.option(bool, "raw", "Read camera raw positives, such as Sony ARW (LibRaw; default on, off for -Dstatic)") orelse !static,
+    };
     if (static) {
         const result = target.result;
         if (result.os.tag != .linux or !result.abi.isMusl()) {
             std.process.fatal("-Dstatic=true needs a Linux musl target, such as -Dtarget=x86_64-linux-musl", .{});
         }
         if (enable_ui) std.process.fatal("-Dstatic=true builds the CLI only: the native UI loads its display libraries at run time", .{});
+        if (codecs.jxl or codecs.raw) std.process.fatal("-Dstatic=true reads TIFF and JPEG only: leave out -Djxl and -Draw", .{});
     }
 
     // Read from git on every build, so the binaries always name the commit
@@ -81,8 +98,9 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version);
     build_options.addOption(bool, "webgpu", enable_webgpu);
+    codecs.addOptions(build_options);
 
-    const root_module = addRootModule(b, target, optimize, build_options, enable_webgpu, null, static);
+    const root_module = addRootModule(b, target, optimize, build_options, enable_webgpu, codecs, null, static);
 
     const exe = b.addExecutable(.{
         .name = "cerealgrain",
@@ -130,7 +148,8 @@ pub fn build(b: *std.Build) void {
         const bundle_options = b.addOptions();
         bundle_options.addOption([]const u8, "version", version);
         bundle_options.addOption(bool, "webgpu", false);
-        const bundle_root = addRootModule(b, bundle_target, .ReleaseFast, bundle_options, false, true, false);
+        codecs.addOptions(bundle_options);
+        const bundle_root = addRootModule(b, bundle_target, .ReleaseFast, bundle_options, false, codecs, true, false);
         const bundle_ui = addUiExecutable(b, bundle_target, .ReleaseFast, bundle_root, true);
         // The CLI goes in too, so testers can send `scanner probe` output.
         const bundle_cli = b.addExecutable(.{
@@ -252,12 +271,43 @@ fn addProgram(
     });
 }
 
+/// The optional image codecs (`src/codecs/`). TIFF and JPEG are always
+/// built: the scanner path links their libraries anyway.
+const Codecs = struct {
+    jxl: bool,
+    raw: bool,
+
+    fn addOptions(self: Codecs, options: *std.Build.Step.Options) void {
+        options.addOption(bool, "codec_jxl", self.jxl);
+        options.addOption(bool, "codec_raw", self.raw);
+    }
+
+    fn link(self: Codecs, b: *std.Build, module: *std.Build.Module) void {
+        module.addCSourceFile(.{ .file = b.path("src/codecs/jpeg.c"), .flags = &.{"-std=c99"} });
+        if (self.jxl) {
+            module.linkSystemLibrary("libjxl", .{ .use_pkg_config = .force });
+            module.linkSystemLibrary("libjxl_threads", .{ .use_pkg_config = .force });
+        }
+        // LibRaw's thread-safe build: the Library and the Frame view decode
+        // on worker threads at once.
+        if (self.raw) {
+            // Paths only: its pkg-config file also names lcms2, which would
+            // then be linked twice (dyld refuses), and libstdc++; its own
+            // dylib loads both.
+            addPkgConfigPaths(b, module, "libraw_r");
+            module.linkSystemLibrary("raw_r", .{ .use_pkg_config = .no });
+            module.addCSourceFile(.{ .file = b.path("src/codecs/raw.c"), .flags = &.{"-std=c99"} });
+        }
+    }
+};
+
 fn addRootModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     build_options: *std.Build.Step.Options,
     enable_webgpu: bool,
+    codecs: Codecs,
     strip: ?bool,
     static: bool,
 ) *std.Build.Module {
@@ -272,6 +322,7 @@ fn addRootModule(
     if (static) {
         linkStaticLibraries(b, root_module);
         root_module.addCSourceFile(.{ .file = b.path("src/processing/jpeg.c"), .flags = &.{"-std=c99"} });
+        codecs.link(b, root_module);
         return root_module;
     }
     root_module.linkSystemLibrary("libtiff-4", .{});
@@ -295,7 +346,23 @@ fn addRootModule(
     }
 
     root_module.addCSourceFile(.{ .file = b.path("src/processing/jpeg.c"), .flags = &.{"-std=c99"} });
+    codecs.link(b, root_module);
     return root_module;
+}
+
+/// A package's include and library paths from pkg-config, without its
+/// libraries.
+fn addPkgConfigPaths(b: *std.Build, module: *std.Build.Module, package: []const u8) void {
+    const pkg_config = b.graph.environ_map.get("PKG_CONFIG") orelse "pkg-config";
+    var words = std.mem.tokenizeAny(u8, b.run(&.{ pkg_config, "--cflags-only-I", "--libs-only-L", package }), " \t\r\n");
+    while (words.next()) |word| {
+        if (std.mem.startsWith(u8, word, "-I")) {
+            module.addIncludePath(.{ .cwd_relative = word[2..] });
+        } else if (std.mem.startsWith(u8, word, "-L")) {
+            module.addLibraryPath(.{ .cwd_relative = word[2..] });
+            module.addRPath(.{ .cwd_relative = word[2..] });
+        }
+    }
 }
 
 /// Links the static libraries the Nix static build provides, with the flags

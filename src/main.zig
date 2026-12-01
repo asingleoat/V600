@@ -635,6 +635,9 @@ fn printProcessingUsage() !void {
         \\          the IR finds in colour, on unless set off here or in processing.toml;
         \\          --color-contrast spreads chroma within each frame's colour families, off unless
         \\          set on here or in processing.toml)
+        \\  export --positive --input PATH [--out-dir DIR] [--basename NAME] [--config PATH]
+        \\         (a digital positive, whole: from the As Shot look, under its folder's look.json
+        \\          and its own <file>.adjust.json; written 16-bit in the render's space)
         \\
     , .{});
 }

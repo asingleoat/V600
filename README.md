@@ -17,8 +17,13 @@ Requires [Nix](https://nixos.org/download/).
 
     git clone <repo> cerealgrain && cd cerealgrain
     nix develop                        # or nix-shell
-    zig build -Dui=true run-ui         # native scan/process/gallery UI
+    zig build -Dui=true run-ui         # native UI: scan, library, frame
     zig build run -- scanner devices   # or drive the CLI directly
+
+Without an interactive shell, `scripts/devenv.sh <command>` runs any
+command in the dev shell's environment, and `scripts/check.sh` runs the
+whole check: tests, builds, and every headless UI smoke
+(`scripts/remote-check.sh HOST` runs it on another machine with Nix).
 
 ## Platform support
 
@@ -58,6 +63,8 @@ rules and the patched epkowa SANE backend. See `nixos/README.md`.
         --frame CX,CY,W,H[,ANGLE_DEG] \
         [--print 8x10 --print-dpi 300]                # inverted/IR-cleaned TIFFs,
                                                       # plus print-sized JPEGs
+    cerealgrain processing export --positive --input photo.ARW  # a digital positive
+                                                      # (TIFF, JPEG, JPEG XL, or camera raw)
 
 Scanning a roll strip by strip (each strip: preview, film area, one LUT
 for the whole roll, full scan; finished strips export in the background):
@@ -111,6 +118,8 @@ opt-in via `CEREALGRAIN_HARDWARE_SMOKE=1` and never run implicitly.
       main.zig              CLI entry point
       scanner/              Linux SANE backend; macOS interpreter backend
       processing/           frame detection, inversion, IR cleaning, render, export
+      codecs/               image formats for digital positives (TIFF, JPEG,
+                            JPEG XL via libjxl, camera raw via LibRaw)
       ui/                   SDL3/Nuklear native UI, workers, process cache
       benchmarks/, tools/   benchmarks and WebGPU tools
     test/

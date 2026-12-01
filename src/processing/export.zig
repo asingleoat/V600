@@ -259,25 +259,6 @@ pub const ImageU16 = struct {
     }
 };
 
-pub const GalleryFileList = struct {
-    files: [][]u8,
-
-    pub fn deinit(self: GalleryFileList, allocator: std.mem.Allocator) void {
-        for (self.files) |file| allocator.free(file);
-        allocator.free(self.files);
-    }
-};
-
-pub const GalleryMutation = struct {
-    file_name: []u8,
-    message: []u8,
-
-    pub fn deinit(self: GalleryMutation, allocator: std.mem.Allocator) void {
-        allocator.free(self.file_name);
-        allocator.free(self.message);
-    }
-};
-
 pub const ExportProgressKind = enum {
     preparing,
     aligning_ir,
@@ -1255,90 +1236,6 @@ pub fn uniqueFrameOutputPath(
     return tiff.generateUniquePath(allocator, io, base_path);
 }
 
-pub fn listGalleryFiles(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    output_dir: []const u8,
-) !GalleryFileList {
-    var dir = std.Io.Dir.cwd().openDir(io, output_dir, .{ .iterate = true }) catch {
-        return .{ .files = try allocator.alloc([]u8, 0) };
-    };
-    defer dir.close(io);
-
-    var files = std.array_list.Managed([]u8).init(allocator);
-    errdefer {
-        for (files.items) |file| allocator.free(file);
-        files.deinit();
-    }
-
-    var iterator = dir.iterate();
-    while (try iterator.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!tiff.isTiffFileName(entry.name)) continue;
-        try files.append(try allocator.dupe(u8, entry.name));
-    }
-
-    std.mem.sort([]u8, files.items, {}, lessThanString);
-    return .{ .files = try files.toOwnedSlice() };
-}
-
-/// Moves an exported frame out of the gallery with `move` (the UI's trash).
-pub fn trashGalleryFile(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    output_dir: []const u8,
-    name: []const u8,
-    move: *const fn (std.mem.Allocator, std.Io, []const u8) anyerror!void,
-) !GalleryMutation {
-    const path = try galleryPath(allocator, output_dir, name);
-    defer allocator.free(path);
-    try requireGalleryFile(io, path);
-    try move(allocator, io, path);
-    const file_name = try allocator.dupe(u8, std.fs.path.basename(path));
-    errdefer allocator.free(file_name);
-    const message = try std.fmt.allocPrint(allocator, "Moved {s} to the Trash", .{file_name});
-    return .{ .file_name = file_name, .message = message };
-}
-
-pub fn deleteGalleryFile(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    output_dir: []const u8,
-    name: []const u8,
-) !GalleryMutation {
-    const path = try galleryPath(allocator, output_dir, name);
-    defer allocator.free(path);
-    try requireGalleryFile(io, path);
-
-    const original_name = try allocator.dupe(u8, std.fs.path.basename(path));
-    errdefer allocator.free(original_name);
-    try std.Io.Dir.cwd().deleteFile(io, path);
-    const message = try std.fmt.allocPrint(allocator, "Deleted {s}", .{original_name});
-    return .{
-        .file_name = original_name,
-        .message = message,
-    };
-}
-
-fn galleryPath(allocator: std.mem.Allocator, output_dir: []const u8, name: []const u8) ![]u8 {
-    if (name.len == 0 or std.fs.path.isAbsolute(name) or
-        std.mem.indexOfScalar(u8, name, '/') != null or
-        std.mem.indexOfScalar(u8, name, '\\') != null)
-    {
-        return error.AccessDenied;
-    }
-    return std.fs.path.join(allocator, &.{ output_dir, name });
-}
-
-fn requireGalleryFile(io: std.Io, path: []const u8) !void {
-    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
-    if (stat.kind != .file) return error.FileNotFound;
-}
-
-fn lessThanString(_: void, lhs: []const u8, rhs: []const u8) bool {
-    return std.mem.lessThan(u8, lhs, rhs);
-}
-
 pub fn buildBatchExportProgress(
     allocator: std.mem.Allocator,
     frame_count: usize,
@@ -1930,68 +1827,4 @@ test "frame output paths use Python unique path suffixes" {
     const path = try uniqueFrameOutputPath(allocator, std.testing.io, dir_path, "roll_a", 0, .ir_inv);
     defer allocator.free(path);
     try std.testing.expect(std.mem.endsWith(u8, path, "/roll_a_01_003.tif"));
-}
-
-test "gallery file listing returns sorted TIFF basenames only" {
-    const allocator = std.testing.allocator;
-    const missing = try listGalleryFiles(allocator, std.testing.io, ".zig-cache/tmp/cerealgrain-gallery-missing");
-    defer missing.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 0), missing.files.len);
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.tif", .data = "" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "A.TIFF", .data = "" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "" });
-    try tmp.dir.createDir(std.testing.io, "nested", .default_dir);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "nested/c.tif", .data = "" });
-
-    const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
-    defer allocator.free(dir_path);
-    const files = try listGalleryFiles(allocator, std.testing.io, dir_path);
-    defer files.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 2), files.files.len);
-    try std.testing.expectEqualStrings("A.TIFF", files.files[0]);
-    try std.testing.expectEqualStrings("b.tif", files.files[1]);
-}
-
-test "gallery trash checks the name, then hands the file to the trash" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "scan.tif", .data = "scan" });
-
-    const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
-    defer allocator.free(dir_path);
-    const Recorder = struct {
-        var moved: usize = 0;
-        fn move(_: std.mem.Allocator, _: std.Io, path: []const u8) anyerror!void {
-            if (!std.mem.endsWith(u8, path, "/scan.tif")) return error.WrongPath;
-            moved += 1;
-        }
-    };
-    const result = try trashGalleryFile(allocator, std.testing.io, dir_path, "scan.tif", Recorder.move);
-    defer result.deinit(allocator);
-    try std.testing.expectEqualStrings("scan.tif", result.file_name);
-    try std.testing.expectEqualStrings("Moved scan.tif to the Trash", result.message);
-    try std.testing.expectEqual(@as(usize, 1), Recorder.moved);
-    try std.testing.expectError(error.AccessDenied, trashGalleryFile(allocator, std.testing.io, dir_path, "../scan.tif", Recorder.move));
-    try std.testing.expectError(error.FileNotFound, trashGalleryFile(allocator, std.testing.io, dir_path, "missing.tif", Recorder.move));
-    try std.testing.expectEqual(@as(usize, 1), Recorder.moved);
-}
-
-test "gallery delete removes file and reports Python message" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "delete_me.tiff", .data = "" });
-
-    const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
-    defer allocator.free(dir_path);
-    const result = try deleteGalleryFile(allocator, std.testing.io, dir_path, "delete_me.tiff");
-    defer result.deinit(allocator);
-    try std.testing.expectEqualStrings("delete_me.tiff", result.file_name);
-    try std.testing.expectEqualStrings("Deleted delete_me.tiff", result.message);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "delete_me.tiff", .{}));
-    try std.testing.expectError(error.AccessDenied, deleteGalleryFile(allocator, std.testing.io, dir_path, "/tmp/delete_me.tiff"));
 }
