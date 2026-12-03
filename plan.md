@@ -127,8 +127,9 @@ open files or a folder, As Shot, exports and prints); Print as its own
 view (the frame on the sheet, soft-proofed); the Scan view's roll session
 first, with each strip's state and Edit Frames; a new-user pass on names, placement, tooltips, and Advanced folds. Left over:
 
-- Positives: RGBA TIFFs and CMYK JPEGs; crop and straighten; a Recents
-  list.
+- Positives: CMYK JPEGs; crop and straighten; a Recents list. A TIFF's
+  alpha is dropped, not composited: transparent areas show the colour
+  stored under them.
 - Raws: the +1.2 stop baseline exposure was measured on three A7R III
   frames in APS-C crop mode; check it on full-frame shots and other
   cameras (DNG's BaselineExposure tag could supply it per file). Highlights

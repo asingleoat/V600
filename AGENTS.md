@@ -552,7 +552,8 @@ deliberately, not by accident.
   strip's state, and Open Exports Folder shows the files.
 - Digital positives (`processing/positive.zig`): images from a camera,
   another scanner, or other photo software, in any format `codecs` reads
-  (TIFF, 8- or 16-bit, and JPEG, RGB or greyscale, with their ICC profiles
+  (TIFF, 8- or 16-bit, and JPEG, RGB or greyscale, a TIFF's alpha
+  dropped (as panorama stitchers write it), with their ICC profiles
   and JPEG's EXIF orientation; JPEG XL through libjxl; camera raws, Sony ARW,
   DNG, and the rest, through LibRaw), opened
   where they are (the Library's Open Photos and Open Photo Folder, the system's

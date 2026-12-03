@@ -42,8 +42,11 @@ pub const Image = struct {
 pub const PageInfo = struct {
     width: u32,
     height: u32,
+    /// The colour samples: 1 (grey) or 3 (RGB).
     samples_per_pixel: u16,
     bits_per_sample: u16,
+    /// Further samples stored with each pixel (alpha), which reading drops.
+    extra_samples: u16 = 0,
 };
 
 pub const RgbIrPageInfo = struct {
@@ -289,6 +292,8 @@ pub fn loadRgbPageRows(allocator: std.mem.Allocator, path: []const u8, first_row
 
     if (c.TIFFSetDirectory(tiff, 0) == 0) return error.MissingRgbPage;
     const info = try readCurrentPageInfo(tiff);
+    // Scans have no alpha; band reads take the samples as stored.
+    if (info.extra_samples != 0) return error.UnsupportedTiff;
     if (first_row >= info.height) return error.RowsOutsidePage;
     const rows = @min(row_count, info.height - first_row);
     const scanline_size_raw = c.TIFFScanlineSize(tiff);
@@ -340,6 +345,7 @@ pub const RgbRowReader = struct {
         const ir = if (c.TIFFSetDirectory(tiff, 2) != 0) try readCurrentPageInfo(tiff) else null;
         if (c.TIFFSetDirectory(tiff, 0) == 0) return error.MissingRgbPage;
         const info = try readCurrentPageInfo(tiff);
+        if (info.extra_samples != 0) return error.UnsupportedTiff;
         const scanline_size_raw = c.TIFFScanlineSize(tiff);
         if (scanline_size_raw <= 0) return error.UnsupportedTiff;
         const scanline_size: usize = @intCast(scanline_size_raw);
@@ -988,18 +994,30 @@ fn readCurrentPageWithInfo(allocator: std.mem.Allocator, tiff: *c.TIFF, info: Pa
     const scanline_size_raw = c.TIFFScanlineSize(tiff);
     if (scanline_size_raw <= 0) return error.UnsupportedTiff;
     const scanline_size: usize = @intCast(scanline_size_raw);
-    const expected_scanline = try expectedScanlineSize(info.width, info.samples_per_pixel, info.bits_per_sample);
+    const stored_samples = info.samples_per_pixel + info.extra_samples;
+    const expected_scanline = try expectedScanlineSize(info.width, stored_samples, info.bits_per_sample);
     if (scanline_size != expected_scanline) return error.UnsupportedTiff;
 
-    const data_len = try std.math.mul(usize, scanline_size, info.height);
+    // The colour samples alone: alpha (an extra sample) is dropped row by row.
+    const row_size = try expectedScanlineSize(info.width, info.samples_per_pixel, info.bits_per_sample);
+    const data_len = try std.math.mul(usize, row_size, info.height);
     const data = try allocator.alloc(u8, data_len);
     errdefer allocator.free(data);
+    const scratch = if (info.extra_samples == 0) null else try allocator.alloc(u8, scanline_size);
+    defer if (scratch) |buffer| allocator.free(buffer);
+    const sample_bytes: usize = info.bits_per_sample / 8;
+    const color_bytes = info.samples_per_pixel * sample_bytes;
+    const stored_bytes = @as(usize, stored_samples) * sample_bytes;
 
     var row: u32 = 0;
     while (row < info.height) : (row += 1) {
-        const offset = @as(usize, row) * scanline_size;
-        if (c.TIFFReadScanline(tiff, data[offset .. offset + scanline_size].ptr, row, 0) < 0) {
+        const out = data[@as(usize, row) * row_size ..][0..row_size];
+        const target = scratch orelse out;
+        if (c.TIFFReadScanline(tiff, target.ptr, row, 0) < 0) {
             return error.TiffReadFailed;
+        }
+        if (scratch) |stored| {
+            for (0..info.width) |x| @memcpy(out[x * color_bytes ..][0..color_bytes], stored[x * stored_bytes ..][0..color_bytes]);
         }
     }
 
@@ -1018,6 +1036,9 @@ fn readCurrentPageInfo(tiff: *c.TIFF) !PageInfo {
     var samples_per_pixel: u16 = 1;
     var bits_per_sample: u16 = 1;
     var planar_config: u16 = c.PLANARCONFIG_CONTIG;
+    var photometric: u16 = c.PHOTOMETRIC_RGB;
+    var extra_count: u16 = 0;
+    var extra_types: ?*u16 = null;
 
     if (c.TIFFGetField(tiff, c.TIFFTAG_IMAGEWIDTH, &width) == 0) return error.UnsupportedTiff;
     if (c.TIFFGetField(tiff, c.TIFFTAG_IMAGELENGTH, &height) == 0) return error.UnsupportedTiff;
@@ -1026,13 +1047,21 @@ fn readCurrentPageInfo(tiff: *c.TIFF) !PageInfo {
     _ = c.TIFFGetField(tiff, c.TIFFTAG_PLANARCONFIG, &planar_config);
     if (planar_config != c.PLANARCONFIG_CONTIG) return error.UnsupportedTiff;
     if (bits_per_sample != 8 and bits_per_sample != 16) return error.UnsupportedTiff;
-    if (samples_per_pixel != 1 and samples_per_pixel != 3) return error.UnsupportedTiff;
+    _ = c.TIFFGetField(tiff, c.TIFFTAG_PHOTOMETRIC, &photometric);
+    _ = c.TIFFGetField(tiff, c.TIFFTAG_EXTRASAMPLES, &extra_count, &extra_types);
+    // Grey or RGB, with any extra samples (alpha, as panorama stitchers
+    // write) after them; CMYK and the like stay unsupported.
+    if (extra_count >= samples_per_pixel) return error.UnsupportedTiff;
+    const color = samples_per_pixel - extra_count;
+    if (color != 1 and color != 3) return error.UnsupportedTiff;
+    if (extra_count != 0 and photometric != c.PHOTOMETRIC_RGB and photometric != c.PHOTOMETRIC_MINISBLACK) return error.UnsupportedTiff;
 
     return .{
         .width = width,
         .height = height,
-        .samples_per_pixel = samples_per_pixel,
+        .samples_per_pixel = color,
         .bits_per_sample = bits_per_sample,
+        .extra_samples = extra_count,
     };
 }
 
@@ -1754,4 +1783,40 @@ fn appendU32(out: *std.array_list.Managed(u8), value: u32) !void {
     var bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &bytes, value, .little);
     try out.appendSlice(&bytes);
+}
+
+test "an RGB page with alpha reads as RGB, the alpha dropped" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(allocator, ".zig-cache/tmp/{s}/rgba.tif", .{tmp.sub_path[0..]}, 0);
+    defer allocator.free(path);
+    // 3 x 2, 16-bit RGBA with unassociated alpha, as Hugin writes panoramas.
+    const width = 3;
+    const height = 2;
+    var pixels: [width * height * 4]u16 = undefined;
+    for (&pixels, 0..) |*value, i| value.* = if (i % 4 == 3) 0xffff else @intCast(i * 1000);
+    {
+        const tiff = c.TIFFOpen(path.ptr, "w") orelse return error.TiffOpenFailed;
+        defer c.TIFFClose(tiff);
+        _ = c.TIFFSetField(tiff, c.TIFFTAG_IMAGEWIDTH, @as(u32, width));
+        _ = c.TIFFSetField(tiff, c.TIFFTAG_IMAGELENGTH, @as(u32, height));
+        _ = c.TIFFSetField(tiff, c.TIFFTAG_SAMPLESPERPIXEL, @as(c_int, 4));
+        _ = c.TIFFSetField(tiff, c.TIFFTAG_BITSPERSAMPLE, @as(c_int, 16));
+        _ = c.TIFFSetField(tiff, c.TIFFTAG_PHOTOMETRIC, @as(c_int, c.PHOTOMETRIC_RGB));
+        _ = c.TIFFSetField(tiff, c.TIFFTAG_PLANARCONFIG, @as(c_int, c.PLANARCONFIG_CONTIG));
+        var extra = [_]u16{c.EXTRASAMPLE_UNASSALPHA};
+        _ = c.TIFFSetField(tiff, c.TIFFTAG_EXTRASAMPLES, @as(c_int, 1), &extra);
+        for (0..height) |row| {
+            if (c.TIFFWriteScanline(tiff, &pixels[row * width * 4], @intCast(row), 0) < 0) return error.TiffWriteFailed;
+        }
+    }
+    const page = try loadRgbPage(allocator, path);
+    defer page.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 3), page.samples_per_pixel);
+    const samples = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(page.data)));
+    try std.testing.expectEqual(@as(usize, width * height * 3), samples.len);
+    for (0..width * height) |i| {
+        for (0..3) |channel| try std.testing.expectEqual(pixels[i * 4 + channel], samples[i * 3 + channel]);
+    }
 }
