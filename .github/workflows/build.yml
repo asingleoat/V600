@@ -17,7 +17,7 @@ jobs:
   macos-app:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The bundle's CFBundleVersion is the commit count.
           fetch-depth: 0
@@ -26,7 +26,7 @@ jobs:
         run: nix develop --command zig build test --summary all
       - name: App bundle
         run: nix develop --command zig build app-bundle
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: CerealGrain-macos-arm64
           path: zig-out/CerealGrain-*-macos-arm64.dmg
@@ -35,7 +35,7 @@ jobs:
   linux-cli:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31
       - name: Static CLI
         run: nix build .#cli-static
@@ -43,7 +43,7 @@ jobs:
         run: result/bin/cerealgrain version
       - name: Archive with its licenses
         run: tar --owner=0 --group=0 -czf cerealgrain-linux-x86_64-static.tar.gz -C result bin share
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cerealgrain-linux-x86_64-static
           path: cerealgrain-linux-x86_64-static.tar.gz
@@ -56,8 +56,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: assets
           merge-multiple: true
